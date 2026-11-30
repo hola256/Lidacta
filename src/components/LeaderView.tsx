@@ -3290,7 +3290,7 @@ export const LeaderView: React.FC = () => {
                                 )}
                               </div>
 
-                              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                              <div className="grid grid-cols-1 gap-4 text-xs">
                                 {/* Strengths */}
                                 <div className="p-4 bg-[#FFF7EF] rounded-xl space-y-2 border border-[#493447]/10">
                                   <span className="font-heading font-bold text-[#2D1B4E] uppercase tracking-wider text-[11px] block">
