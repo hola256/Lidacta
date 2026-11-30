@@ -251,7 +251,7 @@ export const INITIAL_MENTORSHIPS: MentorshipSession[] = [
       {
         id: 'msg_13',
         sender: 'lidacta',
-        text: '¡Impecable! Cambiaste la dinámica de confrontación a colaboración sin ceder un milímetro en tu liderazgo.',
+        text: 'Al validar su prioridad en las prensas y explicar por qué necesitas su experiencia, transformaste su resistencia inicial en un diálogo de colaboración y acuerdos sin ceder en tu objetivo.',
         timestamp: '2026-10-02T10:18:00Z',
         stage: 4,
       },
@@ -296,7 +296,7 @@ export const INITIAL_MENTORSHIPS: MentorshipSession[] = [
     identifiedSkills: ['Asertividad con Reconocimiento', 'Gestión de Acuerdos Operativos', 'Escucha Activa'],
     risksAndImpact: 'Paro no programado en turno nocturno por falta de información crítica de calibración.',
     leaderContribution: 'Haber pospuesto la conversación por temor a fricción y haber reclamado con frustración.',
-    detectedPatterns: 'Tendencia a evitar la confrontación directa con colaboradores con más antigüedad.',
+    detectedPatterns: 'Tendencia a evitar conversaciones directas de retroalimentación y alineación con colaboradores con más antigüedad.',
     leaderAlternatives: [
       'Llamarle la atención por escrito con Recursos Humanos',
       'Conversación privada antes de turno reconociendo su experiencia y acordando su rol modelador',
@@ -1054,7 +1054,7 @@ export const INITIAL_RECOMMENDED_RESOURCES: RecommendedResourceItem[] = [
     stageName: 'Analizar perspectivas y habilidades',
     recommendedAt: '2026-10-12T14:10:00Z',
     estimatedUtility: 'Muy Alta',
-    utilityReason: 'Marco preciso para señalar piezas fuera de tolerancia sin confrontar personalmente al supervisor de turno B.',
+    utilityReason: 'Marco preciso para abordar piezas fuera de tolerancia con hechos observables y respeto en diálogo con el supervisor de turno B.',
     estimatedDifficulty: 'Baja',
     resistanceOrDoubtNotes: 'El líder dudaba de poder mantenerse calmado en piso; la estructura SBI le dio un ancla objetiva.',
   },

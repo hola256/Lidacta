@@ -24,6 +24,7 @@ import {
   buildStage3LocalContextRule,
   buildStage4LocalContextRule,
   buildFeedbackLanguageLocalRule,
+  buildStage4PracticeFallbackReply,
   INSUFFICIENT_EVIDENCE_MESSAGE,
   INSUFFICIENT_STRENGTHS_MESSAGE,
   SkillReconsiderationDirective,
@@ -3494,7 +3495,7 @@ export function generateDeterministicCoaching({
             estimatedUtility: 'Muy Alta',
             utilityReason: 'Estructuración precisa de observaciones en piso basadas en hechos concretos para evitar que el colaborador reaccione a la defensiva.',
             estimatedDifficulty: 'Baja',
-            resistanceOrDoubtNotes: 'Duda inicial del líder sobre cómo iniciar sin que parezca un regaño; se solventa con la frase de apertura del modelo.',
+            resistanceOrDoubtNotes: 'Duda inicial del líder sobre cómo abordar hechos observables con firmeza y respeto sin sonar punitivo; se solventa con la frase de apertura del modelo.',
           },
           {
             title: 'The Feedback Fallacy (Marcus Buckingham & Ashley Goodall)',
@@ -3715,8 +3716,15 @@ export function generateDeterministicCoaching({
 
   if (stage === 4) {
     if (isPracticeMode) {
+      const stage4Result = buildStage4PracticeFallbackReply({
+        leaderName,
+        userMessage,
+        conversationHistory,
+        sessionData,
+        isPracticeMode: true,
+      });
       return {
-        replyText: `[En personaje]: "Hola ${leaderName}, gracias por llamarme. Honestamente he sentido que el ritmo de trabajo ha sido muy pesado y no me quedaba claro qué era lo prioritario esta semana..."\n\n[Retroalimentación de Lidacta]: Escuché un inicio claro. Para fortalecer aún más tu mensaje: cuida no usar frases absolutistas como "nunca" o "siempre". Focalízate en el impacto concreto y hazle una pregunta abierta. ¿Cómo le responderías ahora?`,
+        replyText: stage4Result.replyText,
         readyToAdvance: true,
         advancePrompt: 'Concluir práctica y definir plan de acción (Etapa 5)',
         recommendedResources: [

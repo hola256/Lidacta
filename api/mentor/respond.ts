@@ -854,6 +854,7 @@ function buildStage4LocalContextRule(params: {
 REGLA LOCAL DE ETAPA 4 (PRÁCTICA OPCIONAL Y EVIDENCIA EN SIMULACIÓN):
 - Habilidades vigentes previas a contrastar: ${activeList}${params.isPracticeMode ? ' (sesión en modo práctica/roleplay)' : ''}.
 - Distingue con claridad las conductas observadas durante la simulación práctica (se registran como evidencia de simulación) frente a los hechos relatados de la experiencia real del líder.
+- En el rol de interlocutor y en tu retroalimentación posterior a la simulación, representa y describe emociones o respuestas difíciles (ansiedad, resistencia, frustración, inconformidad, preocupación, molestia o dificultad para aceptar una indicación) fielmente al escenario planteado, sin atribuir intenciones ni etiquetarlas automáticamente como «reclamo», «reproche» o «confrontación» salvo que exista una reclamación o confrontación explícita; ayuda al líder a reconocer qué ocurrió, cómo respondió y qué ajustar con claridad, firmeza y respeto.
 - Si el líder participa en el ejercicio práctico, utiliza sus intervenciones reales para confirmar, precisar, descartar o sustituir habilidades con respaldo concreto en "identifiedSkills" ({ "skill": "...", "evidenceText": "..." }) o en "skillsReconsideration" ("discard", "replace" o "reactivate" con "evidence" y "newEvidenceText").
 - PROHIBIDO inventar habilidades para completar el diagnóstico cuando falte evidencia suficiente, y PROHIBIDO reemplazar el criterio del líder o decidir por él.
 - Si el líder omite la práctica o no realiza simulación, conserva intactas las habilidades previas sin inventar evidencia ni descartes.`;
@@ -868,7 +869,136 @@ REGLA LOCAL DE LENGUAJE DE RETROALIMENTACIÓN Y RECONOCIMIENTO (OBLIGATORIA EN C
 - Diferencia con claridad la validación emocional legítima (acompañar carga, duda, frustración o preocupación sin juzgar) de la evaluación positiva del líder o de sus decisiones.
 - No fuerces reconocimientos en cada intervención: si aún no hay evidencia suficiente, continúa de forma natural mediante escucha activa, reflexión o preguntas pertinentes.
 - Mantén siempre un tono humano, cálido, cercano, respetuoso y natural; nunca vuelvas la mentoría fría, mecánica ni excesivamente formal.
-- Distingue con precisión entre una intención, una decisión elegida, una acción diseñada, una acción programada (con fecha) y una acción efectivamente ejecutada.`;
+- Distingue con precisión entre una intención, una decisión elegida, una acción diseñada, una acción programada (con fecha) y una acción efectivamente ejecutada.
+- Precisión descriptiva (hechos vs. emoción vs. interpretación): describe únicamente lo que observas o lo que el líder relata, sin atribuir intenciones, actitudes o comportamientos que no estén sustentados por la información disponible. Distingue entre lo que la persona expresa explícitamente, la conducta observable, la emoción que manifiesta (ansiedad, frustración, preocupación, molestia, resistencia o inconformidad) y la interpretación que el líder o tú hacen de esa conducta; nunca conviertas automáticamente una emoción o reacción difícil en una intención de confrontación.
+- Uso contextualizado de «reclamo», «reproche», «regaño», «confrontación» y «llamado de atención»: utiliza estos términos únicamente cuando el contexto real lo justifique (por ejemplo, si un colaborador expresa una queja o reclamación explícita, puede describirse como reclamo). Si manifiesta ansiedad, frustración, resistencia, preocupación, molestia o inconformidad sin reclamación explícita, descríbela según esa emoción o conducta observable sin etiquetarla como reclamo ni confrontación. Si el líder utiliza alguna de estas palabras para describir una situación, explora su percepción y los hechos antes de asumir esa interpretación como un hecho confirmado.
+- Simulaciones de Etapa 4: al representar colaboradores con emociones o posturas difíciles (ansiedad, resistencia, frustración, inconformidad, preocupación o molestia) y al dar retroalimentación posterior, mantén fidelidad al escenario sin introducir etiquetas o intenciones ajenas (evita fórmulas como "frente a un reclamo más ansioso" si no hubo reclamo explícito; prefiere descripciones observables como "frente a una respuesta con mayor ansiedad y resistencia") y orienta al líder a revisar qué ocurrió, cómo respondió y qué podría mejorar.
+- Conversaciones de retroalimentación y alineación: al preparar conversaciones difíciles con colaboradores, favorece expresiones como "conversación de retroalimentación", "diálogo de alineación", "conversación para comprender lo ocurrido", "abordar los hechos con claridad y respeto" y "definir acuerdos claros", evitando presentarlas automáticamente como confrontación o acción punitiva, sin suavizar problemas ni restar responsabilidad: impulsa claridad, firmeza, respeto y orientación a soluciones.`;
+}
+
+function hasPositiveNonNegatedMatch(text: string, pattern: RegExp): boolean {
+  const globalPattern = new RegExp(
+    pattern.source,
+    pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`
+  );
+  let match: RegExpExecArray | null;
+  while ((match = globalPattern.exec(text)) !== null) {
+    const prefix = text.slice(Math.max(0, match.index - 28), match.index).toLowerCase();
+    const isNegated =
+      /(?:sin|no\s+hubo|no\s+es|no\s+fue|no\s+hay|no\s+existe|evit(?:ar|ando)|ni)\s+(?:un|una|ning[uú]n|ninguna|el|la|los|las)?\s*$/i.test(
+        prefix
+      );
+    if (!isNegated) return true;
+  }
+  return false;
+}
+
+export function buildStage4PracticeFallbackReply(params: {
+  leaderName: string;
+  userMessage?: string;
+  conversationHistory?: Array<{
+    sender?: string;
+    role?: string;
+    stage?: number | string;
+    text?: string;
+    content?: string;
+  }>;
+  sessionData?: {
+    initialChallenge?: string;
+    chosenAlternative?: string;
+  } | null;
+  isPracticeMode?: boolean;
+}): {
+  replyText: string;
+  scenarioType:
+    | 'invitation'
+    | 'explicit_claim'
+    | 'resistance'
+    | 'anxiety'
+    | 'inconformity'
+    | 'feedback_alignment';
+} {
+  const leaderName = (params.leaderName || 'Líder').trim() || 'Líder';
+  const currentMsg = (params.userMessage || '').trim();
+  const historyTexts = Array.isArray(params.conversationHistory)
+    ? params.conversationHistory
+        .slice(-6)
+        .map((m) => String(m?.text || m?.content || '').trim())
+        .filter(Boolean)
+    : [];
+  const combinedContext = [
+    params.sessionData?.initialChallenge || '',
+    params.sessionData?.chosenAlternative || '',
+    ...historyTexts,
+    currentMsg,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const isPracticeTurn =
+    Boolean(params.isPracticeMode) ||
+    (!/^\[avanzando a etapa 4\]$/i.test(currentMsg) &&
+      currentMsg.length > 0 &&
+      /(?:hola|quiero practicar|simular|ensayar|ensayo|buen d[ií]a|te ped[ií] esta reuni[oó]n|conversemos|gracias por)/i.test(
+        combinedContext
+      ));
+
+  if (!isPracticeTurn) {
+    return {
+      scenarioType: 'invitation',
+      replyText: `Hagamos el ensayo de la conversación de retroalimentación o diálogo de alineación. Imagina que soy la otra persona involucrada: ¿cómo abrirías el diálogo para abordar los hechos con claridad y respeto, y avanzar hacia acuerdos claros? Te leo o escucho para darte retroalimentación.`,
+    };
+  }
+
+  const hasExplicitClaim = hasPositiveNonNegatedMatch(
+    combinedContext,
+    /\b(?:reclamo|reclam[oó]|reclamando|reclamaci[oó]n|queja\s+expl[ií]cita|queja\s+formal|reclam[oó]\s+directamente)\b/i
+  );
+  const hasResistance = hasPositiveNonNegatedMatch(
+    combinedContext,
+    /\b(?:resisten(?:cia|te)|se\s+resiste|postura\s+defensiva|cuesta\s+aceptar|duda\s+en\s+cambiar|se\s+niega|oposici[oó]n\s+al\s+cambio)\b/i
+  );
+  const hasAnxiety = hasPositiveNonNegatedMatch(
+    combinedContext,
+    /\b(?:ansios[oa]?|ansiedad|nervios[oa]?|nerviosismo|inquiet[oa]|angusti|preocupad[oa]|preocupaci[oó]n|abruman?|mucha\s+presi[oó]n)\b/i
+  );
+  const hasInconformity = hasPositiveNonNegatedMatch(
+    combinedContext,
+    /\b(?:inconform[ei]|inconformidad|desacuerdo|molest[oa]|molestia|no\s+est[aá]\s+de\s+acuerdo|descontento)\b/i
+  );
+
+  if (hasExplicitClaim) {
+    return {
+      scenarioType: 'explicit_claim',
+      replyText: `[En personaje]: "Hola ${leaderName}, te expreso directamente mi reclamo porque considero que este ajuste se aplicó sin avisarnos con tiempo y nos afectó en el turno..."\n\n[Retroalimentación de Lidacta]: Ante este reclamo explícito que plantea la persona, sostuviste el espacio sin ponerte a la defensiva. Reconoce puntualmente qué originó su queja antes de explicar el criterio operativo; luego aborda los hechos con claridad y respeto para definir acuerdos claros. ¿Cómo responderías en el siguiente turno?`,
+    };
+  }
+
+  if (hasResistance) {
+    return {
+      scenarioType: 'resistance',
+      replyText: `[En personaje]: "Hola ${leaderName}, gracias por llamarme. La verdad tengo reservas con este cambio; así como veníamos trabajando nos funcionaba y me cuesta ver por qué ajustarlo ahora..."\n\n[Retroalimentación de Lidacta]: En esta ronda respondiste frente a una postura con resistencia y cautela. Distingue lo que la persona expresa de las intenciones que podrías inferir: valida brevemente su inquietud sobre el cambio, evita frases absolutistas y mantén firmeza al abordar los hechos con claridad y respeto para definir acuerdos claros. ¿Cómo ajustarías tu siguiente intervención?`,
+    };
+  }
+
+  if (hasAnxiety) {
+    return {
+      scenarioType: 'anxiety',
+      replyText: `[En personaje]: "Hola ${leaderName}, gracias por el espacio. Honestamente me siento nervioso y con mucha presión esta semana porque temo equivocarme con las nuevas prioridades..."\n\n[Retroalimentación de Lidacta]: En esta ronda dialogaste frente a una respuesta con ansiedad y preocupación por la carga. Mantener un tono sereno ayuda a bajar la tensión sin perder rumbo: confirma qué punto específico le genera inquietud, aborda los hechos con claridad y respeto y acuerda un primer paso verificable. ¿Cómo le responderías ahora?`,
+    };
+  }
+
+  if (hasInconformity) {
+    return {
+      scenarioType: 'inconformity',
+      replyText: `[En personaje]: "Te soy franco, ${leaderName}: quedé inconforme con cómo se distribuyó esta carga porque siento que no se consideró lo que ya teníamos pendiente en el área..."\n\n[Retroalimentación de Lidacta]: En este ensayo la persona expresó su inconformidad de manera directa. Para conducir esta conversación para comprender lo ocurrido y este diálogo de alineación, explora qué parte concreta genera su desacuerdo, aborda los hechos con claridad y respeto y cierra buscando definir acuerdos claros. ¿Cuál sería tu siguiente respuesta?`,
+    };
+  }
+
+  return {
+    scenarioType: 'feedback_alignment',
+    replyText: `[En personaje]: "Hola ${leaderName}, gracias por llamarme. Honestamente he sentido que el ritmo de trabajo ha sido pesado y no me quedaba claro qué era lo prioritario esta semana..."\n\n[Retroalimentación de Lidacta]: En esta conversación de retroalimentación y diálogo de alineación planteaste un inicio claro. Mantén la firmeza y el respeto al abordar los hechos concretos —cuidando evitar frases absolutistas como "nunca" o "siempre"—, pregunta cómo percibe la situación la otra persona y orienta el cierre a definir acuerdos claros. ¿Cómo le responderías ahora?`,
+  };
 }
 
 interface SkillReconsiderationDirective {
@@ -3341,10 +3471,20 @@ export function generateContextualCoachReply(
   }
 
   if (stage === 4) {
+    const stage4Result = buildStage4PracticeFallbackReply({
+      leaderName,
+      userMessage: cleanMsg,
+      conversationHistory: history,
+      sessionData: sessionContext,
+      isPracticeMode: Boolean(sessionContext?.isPracticeMode),
+    });
     return {
-      replyText: `Hagamos el ensayo de la conversación. Imagina que soy la otra persona involucrada: ¿cómo abrirías el diálogo para plantear el tema con claridad y empatía? Te leo o escucho para darte retroalimentación.`,
+      replyText: stage4Result.replyText,
       readyToAdvance: true,
-      advancePrompt: 'Avanzar a Etapa 5: Actuar (Plan de Acción)',
+      advancePrompt:
+        stage4Result.scenarioType === 'invitation'
+          ? 'Avanzar a Etapa 5: Actuar (Plan de Acción)'
+          : 'Concluir práctica y definir plan de acción (Etapa 5)',
       detectedTheme: 'Práctica de Conversación',
       isTherapeuticCase: false,
     };
