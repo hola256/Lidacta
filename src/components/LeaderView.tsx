@@ -324,6 +324,49 @@ export async function executeActionPlanAndAdvanceToStage6({
   return confirmed;
 }
 
+export const STAGE6_RETURN_GUIDANCE_EXACT_TEXT =
+  'Cuando termines de ejecutar tu Plan de Acción, regresa a esta etapa y selecciona el botón «Ya ejecuté mi Plan de Acción». Así podrás reflexionar sobre tus aprendizajes con Lidacta y avanzar hacia tu reporte de retroalimentación antes de cerrar tu proceso.';
+
+export const STAGE6_RETURN_GUIDANCE_BUTTON_LABEL = '«Ya ejecuté mi Plan de Acción»';
+
+export interface SplitStage6ReturnGuidanceResult {
+  mainText: string;
+  guidanceText: string | null;
+}
+
+export function splitStage6ReturnGuidance(params: {
+  text: string;
+  sender?: 'leader' | 'lidacta';
+  stage?: StageNumber | number;
+}): SplitStage6ReturnGuidanceResult {
+  const rawText = typeof params.text === 'string' ? params.text : '';
+  if (params.sender !== 'lidacta' || Number(params.stage) !== 6) {
+    return { mainText: rawText, guidanceText: null };
+  }
+
+  const idx = rawText.indexOf(STAGE6_RETURN_GUIDANCE_EXACT_TEXT);
+  if (idx === -1) {
+    return { mainText: rawText, guidanceText: null };
+  }
+
+  let before = rawText.slice(0, idx);
+  let after = rawText.slice(idx + STAGE6_RETURN_GUIDANCE_EXACT_TEXT.length);
+
+  if (/["“]\s*$/.test(before) && /^\s*["”]/.test(after)) {
+    before = before.replace(/["“]\s*$/, '');
+    after = after.replace(/^\s*["”]/, '');
+  }
+
+  const cleanBefore = before.replace(/\s+$/, '');
+  const cleanAfter = after.replace(/^\s+/, '');
+  const mainText = [cleanBefore, cleanAfter].filter(Boolean).join('\n\n');
+
+  return {
+    mainText,
+    guidanceText: STAGE6_RETURN_GUIDANCE_EXACT_TEXT,
+  };
+}
+
 export const LeaderView: React.FC = () => {
   const {
     currentUser,
@@ -934,62 +977,110 @@ export const LeaderView: React.FC = () => {
     }
   };
 
-  const renderSingleMessage = (msg: {
-    id: string;
-    sender: 'leader' | 'lidacta';
-    text: string;
-    timestamp: string;
-    isLeaderVoiceQuote?: boolean;
-  }) => {
+  const renderSingleMessage = (
+    msg: {
+      id: string;
+      sender: 'leader' | 'lidacta';
+      text: string;
+      timestamp: string;
+      stage?: StageNumber;
+      isLeaderVoiceQuote?: boolean;
+    },
+    fallbackStage?: StageNumber
+  ) => {
     const isLidacta = msg.sender === 'lidacta';
 
     if (isLidacta) {
+      const { mainText, guidanceText } = splitStage6ReturnGuidance({
+        text: msg.text,
+        sender: msg.sender,
+        stage: msg.stage ?? fallbackStage,
+      });
+
+      const buttonIdx = guidanceText
+        ? guidanceText.indexOf(STAGE6_RETURN_GUIDANCE_BUTTON_LABEL)
+        : -1;
+
       return (
-        <div key={msg.id} className="flex gap-2.5 sm:gap-3 items-start animate-in fade-in">
-          <div className="w-8 h-8 rounded-xl bg-[#2D1B4E] text-[#F7B538] flex items-center justify-center font-bold text-xs shrink-0 mt-0.5 shadow-xs">
-            L
-          </div>
-          <div className="flex-1 bg-[#FFF7EF]/50 border border-[#493447]/15 rounded-2xl rounded-tl-sm p-3.5 sm:p-4 shadow-xs space-y-2 min-w-0">
-            <div className="flex items-center justify-between border-b border-[#493447]/10 pb-2">
-              <span className="font-heading font-bold text-xs text-[#2D1B4E]">
-                Lidacta · Mentora Sr.
-              </span>
-              <div className="flex items-center gap-2">
-                {audioState.id === msg.id && audioState.status === 'loading' ? (
-                  <div className="flex items-center gap-1.5 text-xs text-[#BF3A1B] font-medium min-h-[32px] px-2 py-0.5 bg-[#FFD3BF]/30 rounded-lg animate-pulse">
-                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#BF3A1B]" />
-                    <span className="text-[11px] font-semibold">Cargando audio...</span>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => toggleVoicePlayback(msg.text, msg.id)}
-                    title="Escuchar intervención con la voz clonada de Lidacta Mentora"
-                    className="text-[#BF3A1B] hover:text-[#2D1B4E] text-xs flex items-center gap-1 cursor-pointer min-h-[32px] px-2 py-0.5 rounded-lg hover:bg-[#FFD3BF]/20 transition-colors"
-                  >
-                    {audioState.id === msg.id && audioState.status === 'playing' ? (
-                      <>
-                        <VolumeX className="w-3.5 h-3.5 text-[#BF3A1B] animate-pulse" />
-                        <span className="hidden sm:inline font-bold">Pausar</span>
-                      </>
-                    ) : (
-                      <>
-                        <Volume2 className="w-3.5 h-3.5" />
-                        <span className="hidden sm:inline">Escuchar</span>
-                      </>
-                    )}
-                  </button>
-                )}
-                <span className="text-[10px] text-[#4A3F55]/60 tabular-nums">
-                  {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+        <div key={msg.id} className="space-y-2.5 animate-in fade-in">
+          <div className="flex gap-2.5 sm:gap-3 items-start">
+            <div className="w-8 h-8 rounded-xl bg-[#2D1B4E] text-[#F7B538] flex items-center justify-center font-bold text-xs shrink-0 mt-0.5 shadow-xs">
+              L
+            </div>
+            <div className="flex-1 bg-[#FFF7EF]/50 border border-[#493447]/15 rounded-2xl rounded-tl-sm p-3.5 sm:p-4 shadow-xs space-y-2 min-w-0">
+              <div className="flex items-center justify-between border-b border-[#493447]/10 pb-2">
+                <span className="font-heading font-bold text-xs text-[#2D1B4E]">
+                  Lidacta · Mentora Sr.
                 </span>
+                <div className="flex items-center gap-2">
+                  {audioState.id === msg.id && audioState.status === 'loading' ? (
+                    <div className="flex items-center gap-1.5 text-xs text-[#BF3A1B] font-medium min-h-[32px] px-2 py-0.5 bg-[#FFD3BF]/30 rounded-lg animate-pulse">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#BF3A1B]" />
+                      <span className="text-[11px] font-semibold">Cargando audio...</span>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => toggleVoicePlayback(msg.text, msg.id)}
+                      title="Escuchar intervención con la voz clonada de Lidacta Mentora"
+                      className="text-[#BF3A1B] hover:text-[#2D1B4E] text-xs flex items-center gap-1 cursor-pointer min-h-[32px] px-2 py-0.5 rounded-lg hover:bg-[#FFD3BF]/20 transition-colors"
+                    >
+                      {audioState.id === msg.id && audioState.status === 'playing' ? (
+                        <>
+                          <VolumeX className="w-3.5 h-3.5 text-[#BF3A1B] animate-pulse" />
+                          <span className="hidden sm:inline font-bold">Pausar</span>
+                        </>
+                      ) : (
+                        <>
+                          <Volume2 className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">Escuchar</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                  <span className="text-[10px] text-[#4A3F55]/60 tabular-nums">
+                    {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                  </span>
+                </div>
+              </div>
+
+              {mainText && (
+                <div className="text-xs sm:text-sm text-[#4A3F55] leading-relaxed whitespace-pre-line font-normal">
+                  {mainText}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {guidanceText && (
+            <div className="flex gap-2.5 sm:gap-3 items-start">
+              <div className="w-8 shrink-0" aria-hidden="true" />
+              <div
+                data-testid="stage6-return-guidance-box"
+                className="flex-1 min-w-0 bg-[#F1F7F3] border border-[#B7D7C2] rounded-xl p-3.5 sm:p-4 shadow-2xs space-y-1.5"
+              >
+                <div className="flex items-center gap-2">
+                  <Compass className="w-4 h-4 text-[#246B2A] shrink-0" aria-hidden="true" />
+                  <span className="font-heading font-extrabold text-[11px] sm:text-xs tracking-wider uppercase text-[#246B2A]">
+                    PARA CONTINUAR TU PROCESO
+                  </span>
+                </div>
+                <p className="text-xs sm:text-sm text-[#1E3A24] leading-relaxed">
+                  {buttonIdx !== -1 ? (
+                    <>
+                      {guidanceText.slice(0, buttonIdx)}
+                      <strong className="font-bold text-[#143019]">
+                        {STAGE6_RETURN_GUIDANCE_BUTTON_LABEL}
+                      </strong>
+                      {guidanceText.slice(buttonIdx + STAGE6_RETURN_GUIDANCE_BUTTON_LABEL.length)}
+                    </>
+                  ) : (
+                    guidanceText
+                  )}
+                </p>
               </div>
             </div>
-
-            <div className="text-xs sm:text-sm text-[#4A3F55] leading-relaxed whitespace-pre-line font-normal">
-              {msg.text}
-            </div>
-          </div>
+          )}
         </div>
       );
     }
@@ -1913,7 +2004,7 @@ export const LeaderView: React.FC = () => {
                             <>
                               {sortedMessages.length > 0 ? (
                                 <div className="flex flex-col gap-4 w-full">
-                                  {sortedMessages.map((msg) => renderSingleMessage(msg))}
+                                  {sortedMessages.map((msg) => renderSingleMessage(msg, st))}
                                   {isCurrent && isSendingMessage && (
                                     <div className="flex items-center gap-2.5 p-3.5 bg-[#FFF7EF] border border-[#FFD3BF] rounded-2xl text-xs text-[#2D1B4E] shadow-2xs animate-pulse">
                                       <div className="w-7 h-7 rounded-xl bg-[#2D1B4E] text-[#F7B538] flex items-center justify-center font-bold text-xs shrink-0">

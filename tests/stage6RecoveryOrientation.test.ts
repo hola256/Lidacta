@@ -1,8 +1,15 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import http from 'node:http';
 import respondHandler, { generateContextualCoachReply } from '../api/mentor/respond';
 import { generateDeterministicCoaching } from '../server';
+import {
+  splitStage6ReturnGuidance,
+  STAGE6_RETURN_GUIDANCE_EXACT_TEXT,
+  STAGE6_RETURN_GUIDANCE_BUTTON_LABEL,
+} from '../src/components/LeaderView';
 
 const EXACT_GUIDANCE_TEXT =
   'Cuando termines de ejecutar tu Plan de Acción, regresa a esta etapa y selecciona el botón «Ya ejecuté mi Plan de Acción». Así podrás reflexionar sobre tus aprendizajes con Lidacta y avanzar hacia tu reporte de retroalimentación antes de cerrar tu proceso.';
@@ -608,5 +615,84 @@ describe('Etapa 6 — Orientación de regreso tras acordar siguiente paso en pla
     });
     assert.ok(!prodAfterPara.replyText.includes(EXACT_GUIDANCE_TEXT));
     assert.ok(!devAfterPara.replyText.includes(EXACT_GUIDANCE_TEXT));
+  });
+
+  it('6) Separa el recuadro visual de orientación en Etapa 6 sin duplicar ni afectar otras etapas o mensajes', () => {
+    assert.equal(STAGE6_RETURN_GUIDANCE_EXACT_TEXT, EXACT_GUIDANCE_TEXT);
+    assert.equal(STAGE6_RETURN_GUIDANCE_BUTTON_LABEL, '«Ya ejecuté mi Plan de Acción»');
+
+    // 1 y 3) Separación limpia y conservación intacta del resto del mensaje conversacional
+    const beforeText =
+      'Perfecto, queda claro tu siguiente paso para retomar la conversación el martes a las 10:00 AM con tu agenda preparada.';
+    const fullReply = `${beforeText}\n\n${EXACT_GUIDANCE_TEXT}`;
+    const separated = splitStage6ReturnGuidance({
+      text: fullReply,
+      sender: 'lidacta',
+      stage: 6,
+    });
+
+    assert.equal(separated.guidanceText, EXACT_GUIDANCE_TEXT);
+    assert.equal(separated.mainText, beforeText);
+    // 2) No duplicación en la burbuja principal
+    assert.ok(!separated.mainText.includes(EXACT_GUIDANCE_TEXT));
+    assert.ok(!separated.mainText.includes('regresa a esta etapa y selecciona el botón'));
+
+    // También limpia comillas envolventes y conserva texto previo y posterior si existe
+    const afterText = 'Quedo atenta a cuando regreses para revisar cómo te fue.';
+    const quotedReply = `${beforeText}\n\n"${EXACT_GUIDANCE_TEXT}"\n\n${afterText}`;
+    const separatedQuoted = splitStage6ReturnGuidance({
+      text: quotedReply,
+      sender: 'lidacta',
+      stage: 6,
+    });
+    assert.equal(separatedQuoted.guidanceText, EXACT_GUIDANCE_TEXT);
+    assert.equal(separatedQuoted.mainText, `${beforeText}\n\n${afterText}`);
+    assert.ok(!separatedQuoted.mainText.includes(EXACT_GUIDANCE_TEXT));
+
+    // 4) Mensajes de otras etapas (1–5 y 7) y mensajes del líder NO se ven afectados
+    for (const otherStage of [1, 2, 3, 4, 5, 7] as const) {
+      const otherStageResult = splitStage6ReturnGuidance({
+        text: fullReply,
+        sender: 'lidacta',
+        stage: otherStage,
+      });
+      assert.equal(otherStageResult.guidanceText, null);
+      assert.equal(otherStageResult.mainText, fullReply);
+    }
+
+    const leaderResult = splitStage6ReturnGuidance({
+      text: fullReply,
+      sender: 'leader',
+      stage: 6,
+    });
+    assert.equal(leaderResult.guidanceText, null);
+    assert.equal(leaderResult.mainText, fullReply);
+
+    // 5) Mensajes de Etapa 6 sin la orientación mantienen su presentación original
+    const stage6WithoutGuidanceMessages = [
+      'Antes de reflexionar sobre los resultados de tu aplicación, necesito confirmar: ¿Ya ejecutaste tu Plan de Acción?',
+      'Entiendo que la urgencia operativa interrumpió tu semana. ¿Qué te impidió exactamente concretar esa conversación?',
+      'Si presionaste «Ya ejecuté mi Plan de Acción» por error, puedes continuar aquí explorando qué ocurrió antes de retomar.',
+    ];
+    for (const msgText of stage6WithoutGuidanceMessages) {
+      const res = splitStage6ReturnGuidance({
+        text: msgText,
+        sender: 'lidacta',
+        stage: 6,
+      });
+      assert.equal(res.guidanceText, null);
+      assert.equal(res.mainText, msgText);
+    }
+
+    // Verificación estructural del recuadro independiente en LeaderView.tsx
+    const leaderViewSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/LeaderView.tsx'),
+      'utf8'
+    );
+    assert.ok(leaderViewSource.includes('data-testid="stage6-return-guidance-box"'));
+    assert.ok(leaderViewSource.includes('PARA CONTINUAR TU PROCESO'));
+    assert.ok(leaderViewSource.includes('<Compass '));
+    assert.ok(leaderViewSource.includes('{STAGE6_RETURN_GUIDANCE_BUTTON_LABEL}'));
+    assert.ok(leaderViewSource.includes('toggleVoicePlayback(msg.text, msg.id)'));
   });
 });
