@@ -2707,7 +2707,7 @@ export const LeaderView: React.FC = () => {
                                       <span>
                                         {isAdvancingStage
                                           ? 'Avanzando a Etapa 6...'
-                                          : 'Ya ejecuté la acción → Ir a Etapa 6 (Aprender y reflexionar)'}
+                                          : 'Avanzar a la siguiente etapa'}
                                       </span>
                                     </button>
                                   </div>
