@@ -3505,20 +3505,7 @@ export function generateContextualCoachReply(
     const deterministicCorrection = detectStage6ExecutionCorrection(cleanMsg, rawExecutionStatus);
     const executionStatus = deterministicCorrection || rawExecutionStatus;
     const planWhat = sessionContext?.actionPlan?.what?.trim();
-    const mentionsPartial = [
-      'parte',
-      'parcial',
-      'solo alcancé',
-      'solo alcance',
-      'solo pude',
-      'a medias',
-      'avancé algo',
-      'avance algo',
-      'me faltó',
-      'me falto',
-      'todavía falta',
-      'todavia falta',
-    ].some((k) => lowerMsg.includes(k));
+    const mentionsPartial = detectStage6PartialExecutionMention(cleanMsg);
 
     if (executionStatus === 'not_executed') {
       const correctionFields =
@@ -3535,6 +3522,25 @@ export function generateContextualCoachReply(
           detectedTheme: 'Acompañamiento sobre Plan Pendiente (Avance Parcial)',
           isTherapeuticCase: false,
           ...correctionFields,
+        };
+      }
+
+      if (
+        hasConfirmedStage6RecoveryNextStep({
+          userMessage: cleanMsg,
+          history,
+          executionStatus,
+          deterministicCorrection,
+        })
+      ) {
+        return {
+          replyText: `Me parece un paso claro y realista, ${leaderName}, para retomar tu compromiso${
+            planWhat ? ` ("${planWhat}")` : ''
+          }.\n\n${STAGE6_RECOVERY_RETURN_GUIDANCE}`,
+          readyToAdvance: false,
+          advancePrompt: null,
+          detectedTheme: 'Compromiso para Retomar el Plan',
+          isTherapeuticCase: false,
         };
       }
 
@@ -3742,6 +3748,235 @@ function isExplicitStage6ExecutionAffirmation(userMessage: string): boolean {
     /\b(?:ya|si)\s+(?:lo\s+|la\s+)?(?:ejecute|realice|hice|lleve\s+a\s+cabo)\b/.test(norm) ||
     /\bsi\s+ya\s+ejecute\s+mi\s+plan\s+de\s+accion\b/.test(norm)
   );
+}
+
+const STAGE6_RECOVERY_RETURN_GUIDANCE =
+  'Cuando termines de ejecutar tu Plan de Acción, regresa a esta etapa y selecciona el botón «Ya ejecuté mi Plan de Acción». Así podrás reflexionar sobre tus aprendizajes con Lidacta y avanzar hacia tu reporte de retroalimentación antes de cerrar tu proceso.';
+
+function getStage6MessagesFromHistory(history: any[]): any[] {
+  if (!Array.isArray(history) || history.length === 0) return [];
+  const hasExplicitStage6 = history.some(
+    (m: any) => m && typeof m === 'object' && m.stage !== undefined && m.stage !== null && Number(m.stage) === 6
+  );
+  return history.filter((m: any) => {
+    if (!m || typeof m !== 'object') return false;
+    if (m.stage !== undefined && m.stage !== null) {
+      return Number(m.stage) === 6;
+    }
+    return !hasExplicitStage6;
+  });
+}
+
+function detectStage6PartialExecutionMention(userMessage: string): boolean {
+  const norm = normalizeStage6ComparisonText(userMessage || '');
+  if (!norm) return false;
+  return (
+    /\b(?:parcial|parcialmente|a\s+medias|en\s+parte)\b/.test(norm) ||
+    /\b(?:solo\s+alcance|solo\s+pude|avance\s+algo|me\s+falto|todavia\s+falta|aun\s+falta|quedo\s+pendiente)\b/.test(
+      norm
+    ) ||
+    /\b(?:una\s+parte(?:\s+de(?:l)?\s+(?:plan|accion|reunion|conversacion|compromiso|meta|tarea|acuerdo))?|solo\s+(?:esa|una)\s+parte|parte\s+de(?:l)?\s+(?:plan|accion|compromiso|reunion)|hice\s+(?:solo\s+)?(?:una\s+)?parte|ejecute\s+(?:solo\s+)?(?:una\s+)?parte|avance\s+(?:solo\s+)?(?:con\s+)?(?:una\s+)?parte|realice\s+(?:solo\s+)?(?:una\s+)?parte|logre\s+(?:solo\s+)?(?:una\s+)?parte|quedo\s+(?:una\s+)?parte\s+pendiente|falta\s+(?:una\s+)?parte)\b/.test(
+      norm
+    )
+  );
+}
+
+function hasStage6RecoveryGuidanceBeenDelivered(history: any[]): boolean {
+  const stage6Messages = getStage6MessagesFromHistory(history);
+  return stage6Messages.some((m: any) => {
+    const isLidacta = m.sender === 'lidacta' || m.role === 'model';
+    if (!isLidacta) return false;
+    const rawTxt = String(m.text || m.content || '');
+    if (rawTxt.includes('Cuando termines de ejecutar tu Plan de Acción, regresa a esta etapa')) {
+      return true;
+    }
+    const norm = normalizeStage6ComparisonText(rawTxt);
+    const hasReturnAfterExecution =
+      /\b(?:cuando\s+(?:termines|concluyas|hayas\s+ejecutado|ejecutes)|al\s+(?:terminar|concluir|finalizar)\s+(?:de\s+)?ejecutar|una\s+vez\s+que\s+(?:ejecutes|hayas\s+ejecutado|termines)|despues\s+de\s+ejecutar)\b/.test(
+        norm
+      ) && /\b(?:regresa|regresar|vuelve|volver)\s+a\s+esta\s+etapa\b/.test(norm);
+    const hasButtonAction =
+      /\b(?:selecciona|seleccionar|presiona|presionar|elige|elegir|pulsa|pulsar|oprime|oprimir|da\s+clic\s+en|haz\s+clic\s+en)\s+(?:el\s+boton(?:\s+de)?\s+)?["«“]?ya\s+ejecute\s+mi\s+plan\s+de\s+accion["»”]?/.test(
+        norm
+      );
+    const hasPurposeCue =
+      /\b(?:reflexionar\s+(?:sobre|acerca\s+de)\s+tus\s+aprendizajes|reporte\s+de\s+retroalimentacion|antes\s+de\s+cerrar\s+tu\s+proceso)\b/.test(
+        norm
+      );
+    return hasReturnAfterExecution && (hasButtonAction || hasPurposeCue);
+  });
+}
+
+function isSubstantiveStage6ObstacleShare(text: string): boolean {
+  const raw = (text || '').trim();
+  if (!raw || raw.length < 12) return false;
+  if (isExplicitStage6ExecutionAffirmation(raw)) return false;
+  if (isNonSubstantiveNonExecutionNote(raw)) return false;
+
+  const norm = normalizeStage6ComparisonText(raw);
+  const stripped = stripExecutionStatusClarificationClauses(norm);
+  if (!stripped || stripped.length < 10) return false;
+
+  if (
+    /^(?:no|si|ok|okay|vale|gracias|de acuerdo|entiendo|entendido|claro|perfecto|hola|listo|bien)[.!,\s]*$/.test(
+      stripped
+    )
+  ) {
+    return false;
+  }
+
+  const words = stripped.split(/\s+/).filter((w) => w.length >= 2);
+  return words.length >= 3;
+}
+
+function hasPriorStage6ObstacleExploration(history: any[]): boolean {
+  const stage6Messages = getStage6MessagesFromHistory(history);
+  if (stage6Messages.length === 0) return false;
+
+  let hasLidactaObstacleInquiry = false;
+  let firstLeaderObstacleShareIdx = -1;
+
+  for (let i = 0; i < stage6Messages.length; i++) {
+    const m = stage6Messages[i];
+    const senderIsLeader = m.sender === 'leader' || m.role === 'user';
+    const senderIsLidacta = m.sender === 'lidacta' || m.role === 'model';
+    const txt = String(m.text || m.content || '').trim();
+    if (!txt) continue;
+
+    if (senderIsLidacta) {
+      if (txt.includes('¿Ya ejecutaste tu Plan de Acción?')) {
+        continue;
+      }
+
+      const normTxt = normalizeStage6ComparisonText(txt);
+      const isObstacleOrAdjustmentReply =
+        /\b(?:obstaculos?|circunstancias?|impidieron|impidio|dificultad(?:es)?|freno|atraso|sobrecarga|carga|agenda|siguiente paso|que\s+ajustar|ajust[ea]r?|retomar|comprendo|entiendo|agradezco|pensando\s+en)\b/.test(
+          normTxt
+        );
+
+      if (firstLeaderObstacleShareIdx >= 0 && i > firstLeaderObstacleShareIdx) {
+        if (txt.length >= 20 && isObstacleOrAdjustmentReply) {
+          return true;
+        }
+      } else if (
+        /\b(?:obstaculos?|circunstancias?|impidieron|impidio|dificultad(?:es)?|que\s+ajustar|siguiente paso|retomar)\b/.test(
+          normTxt
+        )
+      ) {
+        hasLidactaObstacleInquiry = true;
+      }
+    } else if (senderIsLeader && firstLeaderObstacleShareIdx < 0) {
+      if (isSubstantiveStage6ObstacleShare(txt)) {
+        const normTxt = normalizeStage6ComparisonText(txt);
+        const hasObstacleContextCue =
+          hasLidactaObstacleInquiry ||
+          detectStage6ExecutionCorrection(txt, 'executed') === 'not_executed' ||
+          /\b(?:obstaculos?|impid|pude|tiempo|auditoria|carga|urgencia|reunion|junta|cancel|viaje|incapacidad|prioridad|problema|complic)\b/.test(
+            normTxt
+          );
+        if (hasObstacleContextCue) {
+          firstLeaderObstacleShareIdx = i;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+function hasConfirmedStage6RecoveryNextStep(params: {
+  userMessage: string;
+  history: any[];
+  executionStatus?: string | null;
+  deterministicCorrection?: 'not_executed' | null;
+}): boolean {
+  if (params.executionStatus !== 'not_executed') return false;
+  if (params.deterministicCorrection === 'not_executed') return false;
+
+  const cleanMsg = (params.userMessage || '').trim();
+  if (!cleanMsg || cleanMsg.length < 10) return false;
+  if (cleanMsg.includes('?') || cleanMsg.includes('¿')) return false;
+
+  if (hasStage6RecoveryGuidanceBeenDelivered(params.history)) return false;
+  if (!hasPriorStage6ObstacleExploration(params.history)) return false;
+
+  const normMsg = normalizeStage6ComparisonText(cleanMsg);
+  if (
+    /^no,\s*todavia\s+no\s+he\s+ejecutado\b/.test(normMsg) ||
+    isExplicitStage6ExecutionAffirmation(cleanMsg) ||
+    /\b(?:ya\s+(?:lo|la)\s+(?:hice|realice|ejecute|complete|cerre|tuve)|ya\s+(?:converse|hable|me\s+reuni|termine))\b/.test(
+      normMsg
+    )
+  ) {
+    return false;
+  }
+
+  // Excluir dudas directas/indirectas, incertidumbre o tentatividad
+  if (
+    /\b(?:no\s+se|aun\s+no\s+se|todavia\s+no\s+se|no\s+estoy\s+segur[oa]|no\s+me\s+siento\s+segur[oa]|tengo\s+dudas?|dudo\s+(?:que|si|poder)|no\s+he\s+podido\s+definir|no\s+tengo\s+claro|me\s+cuesta|no\s+creo\s+(?:poder|que)|creo\s+que\s+no|sigo\s+sin\s+tiempo|todavia\s+no\s+tengo|aun\s+no\s+defino|no\s+puedo\s+comprometerme|sin\s+fecha|tal\s+vez|quizas?|a\s+lo\s+mejor|posiblemente|probablemente|puede\s+que|si\s+se\s+puede|si\s+me\s+da\s+tiempo|ojala|espero\s+poder|voy\s+a\s+intentar|intentare|tratare\s+de|voy\s+a\s+tratar|vere\s+si|a\s+ver\s+si)\b/.test(
+      normMsg
+    )
+  ) {
+    return false;
+  }
+
+  // Excluir relatos de intentos pasados fallidos, cancelaciones o bloqueos
+  const hasPastFailureOrSetback =
+    /\b(?:no\s+pude|no\s+se\s+pudo|no\s+logre|no\s+alcanzamos|no\s+alcance|se\s+cancelo|cancelaron|se\s+pospuso|pospusimos|se\s+suspendio|se\s+atraveso|se\s+complico|me\s+impidio|nos\s+impidio|no\s+se\s+dio|no\s+asistio|no\s+llego|salio\s+una\s+urgencia|hubo\s+auditoria|por\s+la\s+auditoria|por\s+falta\s+de\s+tiempo)\b/.test(
+      normMsg
+    ) ||
+    /\b(?:pero|aunque|sin\s+embargo)\s+(?:no\b|se\s+|hubo\b|tuve\b|tuvimos\b|salio\b|fallo\b|cancel)/.test(
+      normMsg
+    );
+  if (hasPastFailureOrSetback) return false;
+
+  const futureActionPattern =
+    /\b(?:voy\s+a\s+(?:hablar(?:le|les|te|me)?|conversar|platicar|reunir(?:me|nos)?|juntar(?:me|nos)?|ver(?:me|nos|lo|la)?|agendar(?:lo|la|le)?|programar(?:lo|la)?|reprogramar(?:lo|la)?|enviar(?:le|les|lo|la)?|mandar(?:le|les|lo|la)?|escribir(?:le|les)?|llamar(?:le|les|lo|la)?|citar(?:lo|la|los|las)?|convocar(?:lo|la|los|las)?|pedir(?:le|les)?|acordar|retomar(?:lo|la)?|ejecutar(?:lo|la)?|hacer(?:lo|la)?|realizar(?:lo|la)?|iniciar(?:lo|la)?|empezar(?:lo|la)?|dar(?:le|les)?|aplicar(?:lo|la)?|implementar(?:lo|la)?|compartir(?:le|les|lo|la)?|presentar(?:le|les|lo|la)?|entregar(?:le|les|lo|la)?)|(?:lo|la)\s+voy\s+a\s+(?:hacer|agendar|programar|reprogramar|retomar|enviar|mandar)|(?:le|les)\s+(?:voy\s+a\s+)?(?:enviar|mandar|escribir|llamar|pedir|presentar|entregar|compartir)|(?:lo|la)\s+hare|retomare|hare|tendre|hablare|conversare|platicare|me\s+reunire|nos\s+reuniremos|agendare|programare|reprogramare|enviare|mandare|escribire|llamare|citare|convocare|pedire|empezare|iniciare|acordaremos|definiremos|compartire|presentare|entregare|me\s+comprometo\s+a|mi\s+siguiente\s+paso\s+(?:es|sera)|siguiente\s+paso\s+sera)\b/gi;
+
+  const pastReschedulePattern =
+    /\b(?:(?:ya\s+)?(?:lo\s+|la\s+)?reprograme\s+para|acabo\s+de\s+(?:agendar|reprogramar)|ya\s+(?:lo\s+|la\s+)?(?:agende|programe)\s+para)\b/gi;
+
+  const hasNonNegatedMatch = (pattern: RegExp) => {
+    pattern.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(normMsg)) !== null) {
+      const prefix = normMsg.slice(Math.max(0, match.index - 22), match.index);
+      const isNegated = /\b(?:no|tampoco|nunca|ni|aun\s+no|todavia\s+no)\s*$/.test(prefix);
+      if (!isNegated) return true;
+    }
+    return false;
+  };
+
+  const hasPositiveCommitment =
+    hasNonNegatedMatch(futureActionPattern) || hasNonNegatedMatch(pastReschedulePattern);
+  if (!hasPositiveCommitment) return false;
+
+  const hasConcreteTimeAnchor =
+    /\b(?:manana|pasado\s+manana|hoy\s+mismo|hoy\s+en\s+la\s+tarde|hoy\s+en\s+la\s+manana|hoy\s+por\s+la\s+tarde|esta\s+tarde|esta\s+noche|esta\s+manana|esta\s+semana|la\s+proxima\s+semana|la\s+siguiente\s+semana|el\s+fin\s+de\s+semana|(?:el|este|proximo|siguiente)\s+(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo)|el\s+dia\s+\d{1,2}|a\s+las\s+\d{1,2}(?::\d{2})?|a\s+la\s+1(?::\d{2})?|al\s+mediodia|antes\s+del\s+turno|despues\s+del\s+turno|primera\s+hora|en\s+la\s+junta\s+(?:de|del|semanal|matutina))\b/.test(
+      normMsg
+    );
+
+  return hasConcreteTimeAnchor;
+}
+
+function buildStage6LocalContextRule(params: { history?: any[] }): string {
+  const alreadyDelivered = hasStage6RecoveryGuidanceBeenDelivered(params.history || []);
+  return `
+REGLA LOCAL DE ETAPA 6 (RECONOCIMIENTO DEL ESTADO REAL DEL COMPROMISO):
+- La aclaración más reciente y explícita del líder SIEMPRE tiene prioridad sobre una selección previa de botón (actionPlanExecutionStatus).
+- Si el líder aclara que aún no ha ejecutado su Plan de Acción, que presionó «Sí» por error o que la acción sigue pendiente:
+  * Reconoce su aclaración con empatía y sin juicios.
+  * Orienta el 100% de tu respuesta al acompañamiento de plan pendiente (explorar obstáculos, circunstancias, ajustes o reprogramación/siguiente paso).
+  * PROHIBIDO preguntar por resultados de una ejecución que no ocurrió o pedir aprendizajes como si ya la hubiera realizado.
+  * Incluye obligatoriamente en tu JSON el campo "correctedExecutionStatus": "not_executed".
+- Si no hay contradicción de estado, omite "correctedExecutionStatus" o envíalo en null.
+- Orientación de regreso a Etapa 6 tras acordar un siguiente paso (exclusivo para cuando actionPlanExecutionStatus === "not_executed" o cuando el líder aclara que aún no ejecuta su plan):
+  * PROHIBIDO incluir este cierre inmediatamente después de que el líder responde «No», mientras sigues explorando obstáculos o circunstancias, cuando el líder informa que ya ejecutó su plan o en cualquier escenario que no sea la recuperación del compromiso.
+  * ${
+    alreadyDelivered
+      ? 'Ya comunicaste previamente la indicación de regresar a la Etapa 6 al terminar de ejecutar el plan; PROHIBIDO volver a repetirla.'
+      : `ÚNICAMENTE después de haber explorado los obstáculos (asegurando que el líder ya compartió lo ocurrido y ya lo trabajaron juntos) y cuando el líder haya definido o confirmado un siguiente paso o compromiso concreto para retomar su Plan de Acción, incluye una sola vez al final de tu respuesta ("replyText") el siguiente texto exacto:\n    "${STAGE6_RECOVERY_RETURN_GUIDANCE}"`
+  }`;
 }
 
 function stripExecutionStatusClarificationClauses(norm: string): string {
@@ -4651,15 +4886,9 @@ Responde SIEMPRE en JSON estricto con esta estructura:
 
     const stage6LocalRule =
       currentStageNum === 6
-        ? `
-REGLA LOCAL DE ETAPA 6 (RECONOCIMIENTO DEL ESTADO REAL DEL COMPROMISO):
-- La aclaración más reciente y explícita del líder SIEMPRE tiene prioridad sobre una selección previa de botón (actionPlanExecutionStatus).
-- Si el líder aclara que aún no ha ejecutado su Plan de Acción, que presionó «Sí» por error o que la acción sigue pendiente:
-  * Reconoce su aclaración con empatía y sin juicios.
-  * Orienta el 100% de tu respuesta al acompañamiento de plan pendiente (explorar obstáculos, circunstancias, ajustes o reprogramación/siguiente paso).
-  * PROHIBIDO preguntar por resultados de una ejecución que no ocurrió o pedir aprendizajes como si ya la hubiera realizado.
-  * Incluye obligatoriamente en tu JSON el campo "correctedExecutionStatus": "not_executed".
-- Si no hay contradicción de estado, omite "correctedExecutionStatus" o envíalo en null.`
+        ? buildStage6LocalContextRule({
+            history: resolvedHistory,
+          })
         : '';
 
     const stage7IsUnexecutedPrompt =
