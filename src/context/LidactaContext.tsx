@@ -3850,7 +3850,10 @@ El Equipo de Lidacta`;
           message: result.message || 'Reporte final enviado exitosamente al correo del líder.',
         };
       } else {
-        const errorMsg = result.error || 'Error al despachar el correo con Resend.';
+        const errorMsg = extractErrorMessage(
+          result.error,
+          'Error al despachar el correo con Resend.'
+        );
         console.warn(`[LIDACTA 📧] Envío fallido de reporte final (caso ${caseId}):`, errorMsg);
         setMentorships((prev) =>
           prev.map((m) =>
@@ -3867,7 +3870,10 @@ El Equipo de Lidacta`;
         return { success: false, message: errorMsg };
       }
     } catch (err: any) {
-      const errorMsg = err?.message || 'Error de red inesperado al entregar correo.';
+      const errorMsg = extractErrorMessage(
+        err,
+        'Error de red inesperado al entregar correo.'
+      );
       console.error(`[LIDACTA 📧] Excepción en envío de reporte final (caso ${caseId}):`, err);
       setMentorships((prev) =>
         prev.map((m) =>

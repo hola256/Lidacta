@@ -1,4 +1,29 @@
 import { UserProfile, FinalFeedbackReport } from '../types/lidacta';
+import { extractErrorMessage } from '../utils/safeError';
+
+export function extractEmailApiError(
+  data: any,
+  status: number | undefined,
+  fallback: string
+): string {
+  if (data && typeof data === 'object') {
+    if (data.error !== undefined && data.error !== null) {
+      const fromError = extractErrorMessage(data.error, '');
+      if (fromError) return fromError;
+    }
+    if (data.message !== undefined && data.message !== null) {
+      const fromMessage = extractErrorMessage(data.message, '');
+      if (fromMessage) return fromMessage;
+    }
+  } else if (typeof data === 'string') {
+    const fromText = extractErrorMessage(data, '');
+    if (fromText) return fromText;
+  }
+  if (typeof status === 'number' && status >= 400) {
+    return `${fallback} (HTTP ${status})`;
+  }
+  return fallback;
+}
 
 export interface EmailServiceOptions {
   to: string;
@@ -98,16 +123,21 @@ export class EmailService {
         };
       }
 
-      console.error('Resend delivery failed:', data.error || data.message || 'Error en servidor');
+      const readableError = extractEmailApiError(
+        data,
+        response.status,
+        'Error al despachar correo de bienvenida'
+      );
+      console.error('Resend delivery failed:', readableError);
       return {
         success: false,
-        error: data.error || data.message || 'Error al despachar correo de bienvenida',
+        error: readableError,
       };
     } catch (error) {
       console.error('Resend delivery failed:', error);
       return {
         success: false,
-        error: (error as any)?.message || 'Error de red al entregar correo',
+        error: extractErrorMessage(error, 'Error de red al entregar correo'),
       };
     }
   }
@@ -140,16 +170,21 @@ export class EmailService {
         };
       }
 
-      console.error('Resend delivery failed:', data.error || data.message);
+      const readableError = extractEmailApiError(
+        data,
+        response.status,
+        'Error al despachar el correo'
+      );
+      console.error('Resend delivery failed:', readableError);
       return {
         success: false,
-        error: data.error || data.message,
+        error: readableError,
       };
     } catch (error) {
       console.error('Resend delivery failed:', error);
       return {
         success: false,
-        error: (error as any)?.message,
+        error: extractErrorMessage(error, 'Error de red al entregar correo'),
       };
     }
   }
@@ -195,13 +230,13 @@ export class EmailService {
       }
       return {
         success: false,
-        error: data.error || data.message || 'Error al despachar correo 48h',
+        error: extractEmailApiError(data, response.status, 'Error al despachar correo 48h'),
       };
     } catch (error) {
       console.error('Error despachando correo 48h:', error);
       return {
         success: false,
-        error: (error as any)?.message || 'Error de red en correo 48h',
+        error: extractErrorMessage(error, 'Error de red en correo 48h'),
       };
     }
   }
@@ -247,13 +282,13 @@ export class EmailService {
       }
       return {
         success: false,
-        error: data.error || data.message || 'Error al despachar correo 5d',
+        error: extractEmailApiError(data, response.status, 'Error al despachar correo 5d'),
       };
     } catch (error) {
       console.error('Error despachando correo 5d:', error);
       return {
         success: false,
-        error: (error as any)?.message || 'Error de red en correo 5d',
+        error: extractErrorMessage(error, 'Error de red en correo 5d'),
       };
     }
   }
@@ -310,13 +345,13 @@ export class EmailService {
       }
       return {
         success: false,
-        error: data.error || data.message || 'Error al enviar alerta Día 8',
+        error: extractEmailApiError(data, response.status, 'Error al enviar alerta Día 8'),
       };
     } catch (error) {
       console.error('Error despachando alerta Día 8 a Administradora:', error);
       return {
         success: false,
-        error: (error as any)?.message || 'Error de red en alerta Día 8',
+        error: extractErrorMessage(error, 'Error de red en alerta Día 8'),
       };
     }
   }
@@ -367,13 +402,13 @@ export class EmailService {
       }
       return {
         success: false,
-        error: data.error || data.message || 'Error al enviar alerta terapéutica',
+        error: extractEmailApiError(data, response.status, 'Error al enviar alerta terapéutica'),
       };
     } catch (error) {
       console.error('Error despachando alerta terapéutica a Administradora:', error);
       return {
         success: false,
-        error: (error as any)?.message || 'Error de red en alerta terapéutica',
+        error: extractErrorMessage(error, 'Error de red en alerta terapéutica'),
       };
     }
   }
@@ -430,16 +465,21 @@ export class EmailService {
         };
       }
 
-      console.error('Error despachando reporte final Etapa 7:', data.error || data.message);
+      const readableError = extractEmailApiError(
+        data,
+        response.status,
+        'Error al despachar el reporte final por correo'
+      );
+      console.error('Error despachando reporte final Etapa 7:', readableError);
       return {
         success: false,
-        error: data.error || data.message || 'Error al despachar el reporte final por correo',
+        error: readableError,
       };
     } catch (error) {
       console.error('Error de red al entregar reporte final Etapa 7:', error);
       return {
         success: false,
-        error: (error as any)?.message || 'Error de red al entregar reporte final',
+        error: extractErrorMessage(error, 'Error de red al entregar reporte final'),
       };
     }
   }

@@ -1,8 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import handler from '../api/send-email';
 import mentorRespondHandler from '../api/mentor/respond';
 import { FinalFeedbackReport, MentorshipSession } from '../src/types/lidacta';
+import { emailService, extractEmailApiError } from '../src/services/emailService';
+import { extractErrorMessage } from '../src/utils/safeError';
 
 describe('Envío Automático del Reporte Final de Etapa 7 (Lidacta & Resend)', () => {
   const sampleReport: FinalFeedbackReport = {
@@ -436,5 +439,83 @@ describe('Envío Automático del Reporte Final de Etapa 7 (Lidacta & Resend)', (
 
     // Estado enviado real: Único estado que confirma éxito
     assert.equal(renderConfirmationState('sent', true), 'ENVIADO_EXITOSO');
+  });
+
+  it('11. api/send-email.ts debe ser autocontenido (sin imports a ../src) y usar notificaciones@taniapadierna.com como respaldo', () => {
+    const sendEmailSrc = fs.readFileSync('api/send-email.ts', 'utf-8');
+    assert.equal(/from\s+['"]\.\.\/src\//.test(sendEmailSrc), false);
+    assert.ok(sendEmailSrc.includes('isQaRequestPayload'));
+    assert.ok(sendEmailSrc.includes('INSUFFICIENT_STRENGTHS_MESSAGE'));
+    assert.ok(
+      sendEmailSrc.includes(
+        "process.env.RESEND_FROM_EMAIL || 'Lidacta <notificaciones@taniapadierna.com>'"
+      )
+    );
+  });
+
+  it('12. Normalización de errores en correo: nunca devuelve [object Object] ante errores de plataforma o red', async () => {
+    // 1. Error tipo envelope de Vercel con objeto { code, message }
+    const vercelObjErr = extractEmailApiError(
+      { error: { code: 'FUNCTION_INVOCATION_FAILED', message: 'A server error has occurred' } },
+      500,
+      'Error al despachar el reporte final por correo'
+    );
+    assert.equal(typeof vercelObjErr, 'string');
+    assert.equal(vercelObjErr, 'A server error has occurred');
+    assert.notEqual(vercelObjErr, '[object Object]');
+
+    // 2. Objeto sin message ni error string (ej. { code: 'ERR_MODULE_NOT_FOUND' })
+    const codeOnlyErr = extractEmailApiError(
+      { error: { code: 'ERR_MODULE_NOT_FOUND' } },
+      500,
+      'Error al despachar el reporte final por correo'
+    );
+    assert.equal(codeOnlyErr, 'ERR_MODULE_NOT_FOUND');
+
+    // 3. Literal '[object Object]' heredado
+    assert.equal(
+      extractErrorMessage('[object Object]', 'Error al entregar el correo.'),
+      'Error al entregar el correo.'
+    );
+
+    // 4. Respuesta real simulada de fetch en emailService.sendFinalFeedbackReport con error tipo objeto
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 'FUNCTION_INVOCATION_FAILED',
+              message: 'No se pudo invocar la función de envío',
+            },
+          }),
+          { status: 500, headers: { 'Content-Type': 'application/json' } }
+        )) as any;
+
+      const resObj = await emailService.sendFinalFeedbackReport({
+        leaderEmail: 'proyectos.coaching@gmail.com',
+        leaderName: 'Líder de Prueba',
+        companyName: 'Empresa Demo',
+        challengeTitle: 'Caso Demo',
+        report: sampleReport,
+      });
+      assert.equal(resObj.success, false);
+      assert.equal(typeof resObj.error, 'string');
+      assert.equal(resObj.error, 'No se pudo invocar la función de envío');
+      assert.notEqual(resObj.error, '[object Object]');
+
+      // 5. Respuesta 502 HTML no-JSON
+      globalThis.fetch = (async () =>
+        new Response('<html>Bad Gateway</html>', { status: 502 })) as any;
+      const resHtml = await emailService.sendFinalFeedbackReport({
+        leaderEmail: 'proyectos.coaching@gmail.com',
+        leaderName: 'Líder de Prueba',
+        report: sampleReport,
+      });
+      assert.equal(resHtml.success, false);
+      assert.equal(resHtml.error, 'Error al despachar el reporte final por correo (HTTP 502)');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

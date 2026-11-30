@@ -17,6 +17,7 @@ import {
   INSUFFICIENT_STRENGTHS_MESSAGE,
 } from '../utils/skillsConsolidator';
 import { QA_TEST_LEADER_ID } from '../utils/testSessionFixtures';
+import { extractErrorMessage } from '../utils/safeError';
 import {
   Compass,
   Send,
@@ -3395,7 +3396,9 @@ export const LeaderView: React.FC = () => {
                                       <strong>
                                         {allUsers.find((u) => u.id === activeMentorship.leaderId)?.email || currentUser.email}
                                       </strong>
-                                      {activeMentorship.finalReportEmailError ? `: ${activeMentorship.finalReportEmailError}` : '.'}
+                                      {activeMentorship.finalReportEmailError
+                                        ? `: ${extractErrorMessage(activeMentorship.finalReportEmailError, 'Error al entregar el correo.')}`
+                                        : '.'}
                                     </span>
                                     <button
                                       type="button"

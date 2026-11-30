@@ -1,6 +1,95 @@
 import { Resend } from 'resend';
-import { INSUFFICIENT_STRENGTHS_MESSAGE } from '../src/utils/skillsConsolidator';
-import { isQaRequestPayload } from '../src/utils/qaIsolation';
+
+// Self-contained constants & QA isolation guard to avoid ERR_MODULE_NOT_FOUND in Vercel Node ESM runtime
+const INSUFFICIENT_STRENGTHS_MESSAGE =
+  'No se cuenta con evidencia suficiente en este proceso para identificar fortalezas observables específicas.';
+
+const QA_LEADER_ID = 'user_qa_leader';
+const QA_LEADER_EMAIL = 'laura.qa@prueba-lidacta.local';
+const QA_EMAIL_DOMAIN = '@prueba-lidacta.local';
+const QA_SESSION_ID_PREFIX = 'ment_qa_';
+const QA_LEADER_NAME = 'Laura Méndez (Líder QA)';
+
+function isQaRequestPayload(payload: any): { isQa: boolean; reason?: string } {
+  if (!payload || typeof payload !== 'object') {
+    return { isQa: false };
+  }
+
+  if (payload.isTestSession === true || payload.isTestSession === 'true') {
+    return { isQa: true, reason: 'isTestSession' };
+  }
+
+  const candidateIds = [
+    payload.leaderId,
+    payload.userId,
+    payload.mentorRequestDetails?.leaderId,
+  ];
+  if (candidateIds.some((id) => typeof id === 'string' && id.trim() === QA_LEADER_ID)) {
+    return { isQa: true, reason: 'QA_TEST_LEADER_ID' };
+  }
+
+  const candidateSessionIds = [
+    payload.sessionId,
+    payload.mentorshipId,
+    payload.caseId,
+    payload.mentorRequestDetails?.sessionId,
+  ];
+  if (
+    candidateSessionIds.some(
+      (sid) => typeof sid === 'string' && sid.trim().startsWith(QA_SESSION_ID_PREFIX)
+    )
+  ) {
+    return { isQa: true, reason: 'ment_qa_sessionId' };
+  }
+
+  const candidateEmails = [
+    payload.leaderEmail,
+    payload.email,
+    payload.to,
+    payload.mentorRequestDetails?.leaderEmail,
+  ];
+  for (const rawEmail of candidateEmails) {
+    if (typeof rawEmail === 'string') {
+      const normalized = rawEmail.trim().toLowerCase();
+      if (normalized === QA_LEADER_EMAIL || normalized.endsWith(QA_EMAIL_DOMAIN)) {
+        return { isQa: true, reason: 'qa_email' };
+      }
+    }
+  }
+
+  const candidateNames = [
+    payload.leaderName,
+    payload.name,
+    payload.mentorRequestDetails?.leaderName,
+  ];
+  if (candidateNames.some((n) => typeof n === 'string' && n.trim() === QA_LEADER_NAME)) {
+    return { isQa: true, reason: 'qa_leader_name' };
+  }
+
+  return { isQa: false };
+}
+
+function toSafeErrorString(err: unknown, fallback: string): string {
+  if (!err) return fallback;
+  if (typeof err === 'string') {
+    const trimmed = err.trim();
+    return trimmed && trimmed !== '[object Object]' ? trimmed : fallback;
+  }
+  if (typeof err === 'object') {
+    const obj = err as Record<string, any>;
+    if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim();
+    if (typeof obj.error === 'string' && obj.error.trim()) return obj.error.trim();
+    if (obj.error && typeof obj.error === 'object') return toSafeErrorString(obj.error, fallback);
+    if (typeof obj.name === 'string' && obj.name.trim()) return obj.name.trim();
+    try {
+      const serialized = JSON.stringify(err);
+      return serialized && serialized !== '{}' ? serialized : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+  return String(err);
+}
 
 export const maxDuration = 60; // 60 segundos de timeout
 
@@ -57,7 +146,7 @@ export default async function handler(req: any, res: any) {
     }
 
     const resendApiKey = process.env.RESEND_API_KEY;
-    const fromEmail = process.env.RESEND_FROM_EMAIL || 'Lidacta <notificaciones@lidacta.com>';
+    const fromEmail = process.env.RESEND_FROM_EMAIL || 'Lidacta <notificaciones@taniapadierna.com>';
     const replyToEmail = process.env.RESEND_REPLY_TO || 'hola@lidacta.com';
 
     console.log(`[API /api/send-email] 🚀 Despachando correo a ${targetEmail} (Tipo: "${type || 'standard'}", Asunto: "${subject || 'Notificación Lidacta'}")`);
@@ -570,12 +659,13 @@ export default async function handler(req: any, res: any) {
     console.log('[API /api/send-email] 📥 Respuesta Resend:', JSON.stringify(resendResult, null, 2));
 
     if (resendResult.error) {
+      const resendErrorText = toSafeErrorString(resendResult.error, 'Error al enviar correo con Resend');
       console.error('[API /api/send-email] ❌ Resend respondió con error:', resendResult.error);
       return res.status(500).json({
         success: false,
-        error: resendResult.error.message || 'Error al enviar correo con Resend',
+        error: resendErrorText,
         details: resendResult.error,
-        message: `Fallo al enviar correo a ${targetEmail}: ${resendResult.error.message || 'Error de entrega'}`,
+        message: `Fallo al enviar correo a ${targetEmail}: ${resendErrorText}`,
       });
     }
 
@@ -587,10 +677,12 @@ export default async function handler(req: any, res: any) {
       message: 'Correo enviado exitosamente vía Resend API',
     });
   } catch (error: any) {
+    const safeErrorText = toSafeErrorString(error, 'Error interno del servidor');
     console.error('[API /api/send-email] ❌ Excepción:', error);
     return res.status(500).json({
       success: false,
-      error: error?.message || 'Error interno del servidor',
+      error: safeErrorText,
+      message: safeErrorText,
     });
   }
 }
