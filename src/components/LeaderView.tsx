@@ -367,6 +367,19 @@ export function splitStage6ReturnGuidance(params: {
   };
 }
 
+export const LIDACTA_AVATAR_ICON_PATH = '/assets/aistudio/icono_fondo_ciruela_0bbc2d6b.svg';
+
+export function resolveLeaderMessageLabel(
+  currentUserName?: string | null,
+  mentorshipLeaderName?: string | null
+): string {
+  const primary = typeof currentUserName === 'string' ? currentUserName.trim() : '';
+  if (primary) return primary;
+  const fallback = typeof mentorshipLeaderName === 'string' ? mentorshipLeaderName.trim() : '';
+  if (fallback) return fallback;
+  return 'Líder';
+}
+
 export const LeaderView: React.FC = () => {
   const {
     currentUser,
@@ -1004,8 +1017,12 @@ export const LeaderView: React.FC = () => {
       return (
         <div key={msg.id} className="space-y-2.5 animate-in fade-in">
           <div className="flex gap-2.5 sm:gap-3 items-start">
-            <div className="w-8 h-8 rounded-xl bg-[#2D1B4E] text-[#F7B538] flex items-center justify-center font-bold text-xs shrink-0 mt-0.5 shadow-xs">
-              L
+            <div className="w-8 h-8 rounded-xl bg-[#2D1B4E] overflow-hidden flex items-center justify-center shrink-0 mt-0.5 shadow-xs">
+              <img
+                src={LIDACTA_AVATAR_ICON_PATH}
+                alt="Lidacta"
+                className="w-full h-full object-contain"
+              />
             </div>
             <div className="flex-1 bg-[#FFF7EF]/50 border border-[#493447]/15 rounded-2xl rounded-tl-sm p-3.5 sm:p-4 shadow-xs space-y-2 min-w-0">
               <div className="flex items-center justify-between border-b border-[#493447]/10 pb-2">
@@ -1086,11 +1103,15 @@ export const LeaderView: React.FC = () => {
     }
 
     // Leader message: styled according to brand guidelines
+    const leaderDisplayName = resolveLeaderMessageLabel(
+      currentUser?.name,
+      activeMentorship?.leaderName
+    );
     return (
       <div key={msg.id} className="flex gap-2.5 sm:gap-3 justify-end items-start animate-in fade-in">
         <div className="max-w-[85%] sm:max-w-xl bg-[#FFD3BF]/30 border border-[#FFD3BF] rounded-2xl rounded-tr-sm p-3.5 sm:p-4 space-y-1 text-right">
           <div className="flex items-center justify-between text-[10px] text-[#4A3F55]/70 mb-1 gap-2">
-            <span className="font-semibold text-[#BF3A1B]">Voz del líder</span>
+            <span className="font-semibold text-[#BF3A1B]">{leaderDisplayName}</span>
             <span className="tabular-nums">
               {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
             </span>
@@ -2007,8 +2028,12 @@ export const LeaderView: React.FC = () => {
                                   {sortedMessages.map((msg) => renderSingleMessage(msg, st))}
                                   {isCurrent && isSendingMessage && (
                                     <div className="flex items-center gap-2.5 p-3.5 bg-[#FFF7EF] border border-[#FFD3BF] rounded-2xl text-xs text-[#2D1B4E] shadow-2xs animate-pulse">
-                                      <div className="w-7 h-7 rounded-xl bg-[#2D1B4E] text-[#F7B538] flex items-center justify-center font-bold text-xs shrink-0">
-                                        L
+                                      <div className="w-7 h-7 rounded-xl bg-[#2D1B4E] overflow-hidden flex items-center justify-center shrink-0">
+                                        <img
+                                          src={LIDACTA_AVATAR_ICON_PATH}
+                                          alt="Lidacta"
+                                          className="w-full h-full object-contain"
+                                        />
                                       </div>
                                       <span className="font-medium italic text-[#4A3F55]">
                                         Lidacta está pensando su respuesta...
