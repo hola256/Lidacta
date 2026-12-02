@@ -1,0 +1,821 @@
+import {
+  authenticateSessionTx,
+  AuthPolicyError,
+  buildClearSessionCookieHeaders,
+  buildSessionCookieHeaders,
+  CSRF_COOKIE_NAME,
+  getAllowedOrigins,
+  getHeaderValue,
+  loginWithPasswordTx,
+  logoutSessionTx,
+  parseCookies,
+  requestPasswordResetTx,
+  confirmPasswordResetTx,
+  SESSION_COOKIE_NAME,
+  verifyCsrfProtection,
+  verifyRequestOrigin,
+} from './auth';
+import {
+  assertCanReadPersonalData,
+  assertConsentOwner,
+  ConsentPolicyError,
+  grantHrSummaryConsentTx,
+  grantPersonalConsentTx,
+  revokeHrSummaryConsentTx,
+  revokePersonalConsentTx,
+  syncAuthorizedHrSummaryTx,
+  syncAuthorizedPersonalDataTx,
+} from './consent';
+import {
+  acceptInvitationTx,
+  createInvitationTx,
+  InvitationPolicyError,
+  revokeInvitationTx,
+} from './invitations';
+import { PasswordPolicyError } from './password';
+import {
+  getLockedCompanySeatUsageTx,
+  QuotaPolicyError,
+  updateCompanyQuotasWithAuditTx,
+} from './quotas';
+import {
+  deactivateUserAndRevokeSessionsTx,
+  listHrSummariesForActorTx,
+  listUsersForActorTx,
+  RbacPolicyError,
+  requireRole,
+  resolveScopedCompanyId,
+} from './rbac';
+import {
+  DatabaseUnavailableError,
+  withSupabaseTransaction,
+} from './supabaseClient';
+import type {
+  DbPersonalConsentRecord,
+  DbQueryExecutor,
+  PersonalConsentPurpose,
+  PersonalConsentStatus,
+  UserRole,
+} from './types';
+
+export interface HttpHandlerRequest {
+  method?: string;
+  url?: string;
+  query?: Record<string, string | string[] | undefined>;
+  headers?: Record<string, string | string[] | undefined>;
+  body?: unknown;
+}
+
+export interface HttpHandlerResponse {
+  status(code: number): HttpHandlerResponse;
+  json(payload: unknown): unknown;
+  setHeader(name: string, value: string | string[]): void;
+  end(): unknown;
+}
+
+function getQueryParam(
+  req: HttpHandlerRequest,
+  key: string
+): string | undefined {
+  if (req.query && key in req.query) {
+    const val = req.query[key];
+    return Array.isArray(val) ? val[0] : val;
+  }
+  if (req.url) {
+    try {
+      const parsed = new URL(req.url, 'http://localhost');
+      return parsed.searchParams.get(key) ?? undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function applySafeCorsHeaders(
+  req: HttpHandlerRequest,
+  res: HttpHandlerResponse,
+  methods: string
+): void {
+  const originHeader = getHeaderValue(req.headers, 'origin')?.trim();
+  const allowedOrigins = getAllowedOrigins(req);
+
+  if (originHeader && allowedOrigins.includes(originHeader)) {
+    res.setHeader('Access-Control-Allow-Origin', originHeader);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Vary', 'Origin');
+  }
+  res.setHeader('Access-Control-Allow-Methods', methods);
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Accept, X-CSRF-Token'
+  );
+  res.setHeader('Cache-Control', 'no-store');
+}
+
+function parseJsonBody(rawBody: unknown): Record<string, unknown> {
+  if (!rawBody) return {};
+  if (typeof rawBody === 'string') {
+    try {
+      const parsed = JSON.parse(rawBody);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+      return {};
+    } catch {
+      return {};
+    }
+  }
+  if (typeof rawBody === 'object' && !Array.isArray(rawBody)) {
+    return rawBody as Record<string, unknown>;
+  }
+  return {};
+}
+
+function sendErrorResponse(res: HttpHandlerResponse, error: unknown): void {
+  if (
+    error instanceof AuthPolicyError ||
+    error instanceof QuotaPolicyError ||
+    error instanceof ConsentPolicyError ||
+    error instanceof InvitationPolicyError ||
+    error instanceof RbacPolicyError ||
+    error instanceof PasswordPolicyError ||
+    error instanceof DatabaseUnavailableError
+  ) {
+    const payload: Record<string, unknown> = {
+      success: false,
+      error: error.code,
+      message: error.message,
+    };
+    if (error instanceof ConsentPolicyError && error.authoritativeState) {
+      payload.authoritativeState = error.authoritativeState;
+    }
+    if (error instanceof AuthPolicyError && error.retryAfterSeconds) {
+      res.setHeader('Retry-After', String(error.retryAfterSeconds));
+    }
+    res.status(error.statusCode).json(payload);
+    return;
+  }
+
+  res.status(500).json({
+    success: false,
+    error: 'INTERNAL_SERVER_ERROR',
+    message: 'Error interno al procesar la solicitud.',
+  });
+}
+
+async function authenticateFromRequestTx(
+  executor: DbQueryExecutor,
+  req: HttpHandlerRequest,
+  now: Date
+) {
+  const cookies = parseCookies(getHeaderValue(req.headers, 'cookie'));
+  const sessionToken = cookies[SESSION_COOKIE_NAME] || '';
+  const session = await authenticateSessionTx(executor, {
+    sessionToken,
+    now,
+  });
+  return { session, sessionToken, csrfToken: cookies[CSRF_COOKIE_NAME] || '' };
+}
+
+export async function handleV2Auth(
+  req: HttpHandlerRequest,
+  res: HttpHandlerResponse,
+  dbOverride?: DbQueryExecutor,
+  now: Date = new Date()
+): Promise<void> {
+  applySafeCorsHeaders(req, res, 'GET,POST,OPTIONS');
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+
+  try {
+    const action = getQueryParam(req, 'action') || 'session';
+    const body = parseJsonBody(req.body);
+
+    if (req.method === 'GET' && action === 'session') {
+      const authState = await withSupabaseTransaction(
+        (tx) => authenticateFromRequestTx(tx, req, now),
+        dbOverride
+      );
+      if (authState.session.renewed && authState.sessionToken) {
+        res.setHeader(
+          'Set-Cookie',
+          buildSessionCookieHeaders({
+            sessionToken: authState.sessionToken,
+            csrfToken: authState.csrfToken,
+            expiresAt: new Date(authState.session.expiresAt),
+            now,
+          })
+        );
+      }
+      res.status(200).json({
+        success: true,
+        authenticated: true,
+        user: {
+          id: authState.session.actor.userId,
+          companyId: authState.session.actor.companyId,
+          role: authState.session.actor.role,
+          email: authState.session.userEmail,
+          name: authState.session.userName,
+          accountClassification: authState.session.accountClassification,
+        },
+        csrfToken: authState.csrfToken || null,
+        expiresAt: authState.session.expiresAt,
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && action === 'login') {
+      verifyRequestOrigin(req);
+      const result = await withSupabaseTransaction(
+        (tx) =>
+          loginWithPasswordTx(tx, {
+            email: String(body.email || ''),
+            password: String(body.password || ''),
+            now,
+          }),
+        dbOverride
+      );
+
+      res.setHeader(
+        'Set-Cookie',
+        buildSessionCookieHeaders({
+          sessionToken: result.sessionToken,
+          csrfToken: result.csrfToken,
+          expiresAt: new Date(result.session.expiresAt),
+          now,
+        })
+      );
+
+      res.status(200).json({
+        success: true,
+        authenticated: true,
+        user: {
+          id: result.session.actor.userId,
+          companyId: result.session.actor.companyId,
+          role: result.session.actor.role,
+          email: result.session.userEmail,
+          name: result.session.userName,
+          accountClassification: result.session.accountClassification,
+        },
+        csrfToken: result.csrfToken,
+        expiresAt: result.session.expiresAt,
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && action === 'logout') {
+      verifyCsrfProtection(req);
+      const cookies = parseCookies(getHeaderValue(req.headers, 'cookie'));
+      const sessionToken = cookies[SESSION_COOKIE_NAME] || '';
+      await withSupabaseTransaction(
+        (tx) => logoutSessionTx(tx, sessionToken, now),
+        dbOverride
+      );
+      res.setHeader('Set-Cookie', buildClearSessionCookieHeaders());
+      res.status(200).json({ success: true });
+      return;
+    }
+
+    if (req.method === 'POST' && action === 'request-reset') {
+      verifyRequestOrigin(req);
+      await withSupabaseTransaction(
+        (tx) =>
+          requestPasswordResetTx(tx, {
+            email: String(body.email || ''),
+            now,
+          }),
+        dbOverride
+      );
+      // Nunca revelar si el correo existe ni exponer el token en la respuesta HTTP
+      res.status(200).json({
+        success: true,
+        message:
+          'Si el correo corresponde a una cuenta activa, se generara un enlace de recuperacion.',
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && action === 'confirm-reset') {
+      verifyRequestOrigin(req);
+      await withSupabaseTransaction(
+        (tx) =>
+          confirmPasswordResetTx(tx, {
+            resetToken: String(body.token || ''),
+            newPassword: String(body.newPassword || ''),
+            now,
+          }),
+        dbOverride
+      );
+      res.setHeader('Set-Cookie', buildClearSessionCookieHeaders());
+      res.status(200).json({
+        success: true,
+        message: 'Contrasena actualizada y sesiones anteriores revocadas.',
+      });
+      return;
+    }
+
+    res.status(405).json({ success: false, error: 'METHOD_NOT_ALLOWED' });
+  } catch (error) {
+    sendErrorResponse(res, error);
+  }
+}
+
+export async function handleV2Companies(
+  req: HttpHandlerRequest,
+  res: HttpHandlerResponse,
+  dbOverride?: DbQueryExecutor,
+  now: Date = new Date()
+): Promise<void> {
+  applySafeCorsHeaders(req, res, 'GET,PATCH,OPTIONS');
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+
+  try {
+    const body = parseJsonBody(req.body);
+    const requestedCompanyId =
+      getQueryParam(req, 'companyId') ??
+      (typeof body.companyId === 'string' ? body.companyId : undefined);
+
+    if (req.method === 'GET') {
+      const data = await withSupabaseTransaction(async (tx) => {
+        const { session } = await authenticateFromRequestTx(tx, req, now);
+        requireRole(session.actor, ['admin', 'hr']);
+        const companyId = resolveScopedCompanyId(
+          session.actor,
+          requestedCompanyId
+        );
+        return getLockedCompanySeatUsageTx(tx, companyId, now);
+      }, dbOverride);
+
+      res.status(200).json({ success: true, ...data });
+      return;
+    }
+
+    if (req.method === 'PATCH') {
+      verifyCsrfProtection(req);
+      const data = await withSupabaseTransaction(async (tx) => {
+        const { session } = await authenticateFromRequestTx(tx, req, now);
+        requireRole(session.actor, ['admin']);
+        const companyId = resolveScopedCompanyId(
+          session.actor,
+          requestedCompanyId
+        );
+        return updateCompanyQuotasWithAuditTx(tx, {
+          companyId,
+          actorUserId: session.actor.userId,
+          actorRole: session.actor.role,
+          newLeaderSeatLimit: Number(body.leaderSeatLimit),
+          newHrSeatLimit: Number(body.hrSeatLimit),
+          reason: typeof body.reason === 'string' ? body.reason : undefined,
+          now,
+        });
+      }, dbOverride);
+
+      res.status(200).json({ success: true, ...data });
+      return;
+    }
+
+    res.status(405).json({ success: false, error: 'METHOD_NOT_ALLOWED' });
+  } catch (error) {
+    sendErrorResponse(res, error);
+  }
+}
+
+export async function handleV2Users(
+  req: HttpHandlerRequest,
+  res: HttpHandlerResponse,
+  dbOverride?: DbQueryExecutor,
+  now: Date = new Date()
+): Promise<void> {
+  applySafeCorsHeaders(req, res, 'GET,PATCH,OPTIONS');
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+
+  try {
+    const body = parseJsonBody(req.body);
+
+    if (req.method === 'GET') {
+      const requestedCompanyId = getQueryParam(req, 'companyId');
+      const users = await withSupabaseTransaction(async (tx) => {
+        const { session } = await authenticateFromRequestTx(tx, req, now);
+        return listUsersForActorTx(tx, session.actor, requestedCompanyId);
+      }, dbOverride);
+
+      res.status(200).json({ success: true, users });
+      return;
+    }
+
+    if (req.method === 'PATCH') {
+      verifyCsrfProtection(req);
+      const action = getQueryParam(req, 'action');
+      if (action !== 'deactivate') {
+        res.status(400).json({ success: false, error: 'INVALID_ACTION' });
+        return;
+      }
+
+      const targetUserId = String(body.userId || '');
+      const updatedUser = await withSupabaseTransaction(async (tx) => {
+        const { session } = await authenticateFromRequestTx(tx, req, now);
+        return deactivateUserAndRevokeSessionsTx(tx, {
+          actor: session.actor,
+          targetUserId,
+          now,
+        });
+      }, dbOverride);
+
+      res.status(200).json({ success: true, user: updatedUser });
+      return;
+    }
+
+    res.status(405).json({ success: false, error: 'METHOD_NOT_ALLOWED' });
+  } catch (error) {
+    sendErrorResponse(res, error);
+  }
+}
+
+export async function handleV2Invitations(
+  req: HttpHandlerRequest,
+  res: HttpHandlerResponse,
+  dbOverride?: DbQueryExecutor,
+  now: Date = new Date()
+): Promise<void> {
+  applySafeCorsHeaders(req, res, 'GET,POST,DELETE,OPTIONS');
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+
+  try {
+    const action = getQueryParam(req, 'action');
+    const body = parseJsonBody(req.body);
+
+    if (req.method === 'GET') {
+      const requestedCompanyId = getQueryParam(req, 'companyId');
+      const invitations = await withSupabaseTransaction(async (tx) => {
+        const { session } = await authenticateFromRequestTx(tx, req, now);
+        requireRole(session.actor, ['admin', 'hr']);
+        const companyId = resolveScopedCompanyId(
+          session.actor,
+          requestedCompanyId
+        );
+        const rowsRes = await tx.query<{
+          id: string;
+          company_id: string;
+          email: string;
+          role: UserRole;
+          status: string;
+          expires_at: string | Date;
+        }>(
+          `SELECT id, company_id, email, role, status, expires_at
+           FROM invitations
+           WHERE company_id = $1
+           ORDER BY created_at DESC`,
+          [companyId]
+        );
+        return rowsRes.rows.map((r) => ({
+          id: r.id,
+          companyId: r.company_id,
+          email: r.email,
+          role: r.role,
+          status: r.status,
+          expiresAt:
+            r.expires_at instanceof Date
+              ? r.expires_at.toISOString()
+              : String(r.expires_at),
+        }));
+      }, dbOverride);
+
+      res.status(200).json({ success: true, invitations });
+      return;
+    }
+
+    if (req.method === 'POST' && action === 'accept') {
+      verifyRequestOrigin(req);
+      const accepted = await withSupabaseTransaction(
+        (tx) =>
+          acceptInvitationTx(tx, {
+            token: String(body.token || ''),
+            name: String(body.name || ''),
+            password: String(body.password || ''),
+            now,
+          }),
+        dbOverride
+      );
+
+      res.status(201).json({
+        success: true,
+        user: accepted.user,
+        invitation: accepted.invitation,
+      });
+      return;
+    }
+
+    if (req.method === 'POST') {
+      verifyCsrfProtection(req);
+      const created = await withSupabaseTransaction(async (tx) => {
+        const { session } = await authenticateFromRequestTx(tx, req, now);
+        return createInvitationTx(tx, {
+          actor: session.actor,
+          companyId:
+            typeof body.companyId === 'string' ? body.companyId : undefined,
+          email: String(body.email || ''),
+          role: body.role as UserRole,
+          now,
+        });
+      }, dbOverride);
+
+      res.status(201).json({
+        success: true,
+        invitation: created.invitation,
+      });
+      return;
+    }
+
+    if (req.method === 'DELETE') {
+      verifyCsrfProtection(req);
+      const invitationId =
+        getQueryParam(req, 'id') ??
+        (typeof body.invitationId === 'string' ? body.invitationId : '');
+      const revoked = await withSupabaseTransaction(async (tx) => {
+        const { session } = await authenticateFromRequestTx(tx, req, now);
+        return revokeInvitationTx(tx, {
+          actor: session.actor,
+          invitationId,
+          now,
+        });
+      }, dbOverride);
+
+      res.status(200).json({ success: true, invitation: revoked });
+      return;
+    }
+
+    res.status(405).json({ success: false, error: 'METHOD_NOT_ALLOWED' });
+  } catch (error) {
+    sendErrorResponse(res, error);
+  }
+}
+
+export async function handleV2Consents(
+  req: HttpHandlerRequest,
+  res: HttpHandlerResponse,
+  dbOverride?: DbQueryExecutor,
+  now: Date = new Date()
+): Promise<void> {
+  applySafeCorsHeaders(req, res, 'GET,POST,PUT,OPTIONS');
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+
+  try {
+    const scope = getQueryParam(req, 'scope');
+    const body = parseJsonBody(req.body);
+
+    if (req.method === 'GET' && scope === 'hr-summaries') {
+      const requestedCompanyId = getQueryParam(req, 'companyId');
+      const summaries = await withSupabaseTransaction(async (tx) => {
+        const { session } = await authenticateFromRequestTx(tx, req, now);
+        return listHrSummariesForActorTx(tx, session.actor, requestedCompanyId);
+      }, dbOverride);
+      res.status(200).json({ success: true, summaries });
+      return;
+    }
+
+    if (req.method === 'GET' && scope === 'personal') {
+      const targetUserIdParam = getQueryParam(req, 'userId');
+      const purpose = getQueryParam(req, 'purpose') as
+        | PersonalConsentPurpose
+        | undefined;
+      if (
+        purpose !== 'whatsapp_contact' &&
+        purpose !== 'birthday_greetings'
+      ) {
+        res.status(400).json({ success: false, error: 'INVALID_PURPOSE' });
+        return;
+      }
+
+      const personalData = await withSupabaseTransaction(async (tx) => {
+        const { session } = await authenticateFromRequestTx(tx, req, now);
+        const targetUserId = targetUserIdParam || session.actor.userId;
+
+        const consentRes = await tx.query<{
+          purpose: PersonalConsentPurpose;
+          status: PersonalConsentStatus;
+          consent_version: number;
+          legal_notice_version: string;
+          granted_at: string | Date | null;
+          revoked_at: string | Date | null;
+          updated_at: string | Date;
+        }>(
+          `SELECT purpose, status, consent_version, legal_notice_version,
+                  granted_at, revoked_at, updated_at
+           FROM user_consents
+           WHERE user_id = $1 AND purpose = $2`,
+          [targetUserId, purpose]
+        );
+        const row = consentRes.rows[0];
+        const consentRecord: Pick<
+          DbPersonalConsentRecord,
+          'purpose' | 'status' | 'consentVersion'
+        > | null = row
+          ? {
+              purpose: row.purpose,
+              status: row.status,
+              consentVersion: row.consent_version,
+            }
+          : null;
+
+        assertCanReadPersonalData(
+          session.actor,
+          targetUserId,
+          purpose,
+          consentRecord
+        );
+
+        const userRes = await tx.query<{
+          birth_date: string | Date | null;
+          whatsapp: string | null;
+          company_id: string;
+        }>(
+          `SELECT birth_date, whatsapp, company_id
+           FROM users
+           WHERE id = $1`,
+          [targetUserId]
+        );
+        const uRow = userRes.rows[0];
+        if (!uRow) {
+          throw new RbacPolicyError(
+            404,
+            'USER_NOT_FOUND',
+            'Usuario no encontrado.'
+          );
+        }
+
+        if (session.actor.role === 'admin' && session.actor.userId !== targetUserId) {
+          await tx.query(
+            `INSERT INTO hr_access_audit_logs (
+               actor_user_id,
+               company_id,
+               action
+             ) VALUES ($1, $2, 'view_personal_consent_status')`,
+            [session.actor.userId, session.actor.companyId]
+          );
+        }
+
+        return {
+          purpose,
+          consent: consentRecord ?? {
+            purpose,
+            status: 'not_requested',
+            consentVersion: 0,
+          },
+          birthDate:
+            purpose === 'birthday_greetings' ? (uRow.birth_date ?? null) : undefined,
+          whatsapp:
+            purpose === 'whatsapp_contact' ? (uRow.whatsapp ?? null) : undefined,
+        };
+      }, dbOverride);
+
+      res.status(200).json({ success: true, ...personalData });
+      return;
+    }
+
+    if (req.method === 'POST') {
+      verifyCsrfProtection(req);
+
+      if (scope === 'hr-grant' || scope === 'hr-revoke') {
+        const mentorshipId = String(body.mentorshipId || '').trim();
+        if (!mentorshipId) {
+          res.status(400).json({ success: false, error: 'MENTORSHIP_ID_REQUIRED' });
+          return;
+        }
+        const record = await withSupabaseTransaction(async (tx) => {
+          const { session } = await authenticateFromRequestTx(tx, req, now);
+          if (typeof body.userId === 'string' || typeof body.companyId === 'string') {
+            assertConsentOwner(
+              session.actor,
+              String(body.userId || session.actor.userId),
+              String(body.companyId || session.actor.companyId)
+            );
+          }
+          return scope === 'hr-grant'
+            ? grantHrSummaryConsentTx(tx, { actor: session.actor, mentorshipId })
+            : revokeHrSummaryConsentTx(tx, { actor: session.actor, mentorshipId });
+        }, dbOverride);
+
+        res.status(200).json({ success: true, summary: record });
+        return;
+      }
+
+      if (scope === 'personal-grant' || scope === 'personal-revoke') {
+        const purpose = body.purpose as PersonalConsentPurpose;
+        if (
+          purpose !== 'whatsapp_contact' &&
+          purpose !== 'birthday_greetings'
+        ) {
+          res.status(400).json({ success: false, error: 'INVALID_PURPOSE' });
+          return;
+        }
+        const legalNoticeVersion = String(body.legalNoticeVersion || 'v1');
+        const consent = await withSupabaseTransaction(async (tx) => {
+          const { session } = await authenticateFromRequestTx(tx, req, now);
+          const targetUserId = String(body.userId || session.actor.userId);
+          const targetCompanyId = String(
+            body.companyId || session.actor.companyId
+          );
+          return scope === 'personal-grant'
+            ? grantPersonalConsentTx(tx, {
+                actor: session.actor,
+                targetUserId,
+                targetCompanyId,
+                purpose,
+                legalNoticeVersion,
+              })
+            : revokePersonalConsentTx(tx, {
+                actor: session.actor,
+                targetUserId,
+                targetCompanyId,
+                purpose,
+                legalNoticeVersion,
+              });
+        }, dbOverride);
+
+        res.status(200).json({ success: true, consent });
+        return;
+      }
+    }
+
+    if (req.method === 'PUT') {
+      verifyCsrfProtection(req);
+
+      if (scope === 'hr-summary') {
+        const mentorshipId = String(body.mentorshipId || '').trim();
+        const clientConsentVersion = Number(body.consentVersion);
+        if (!mentorshipId) {
+          res.status(400).json({ success: false, error: 'MENTORSHIP_ID_REQUIRED' });
+          return;
+        }
+        const record = await withSupabaseTransaction(async (tx) => {
+          const { session } = await authenticateFromRequestTx(tx, req, now);
+          if (typeof body.userId === 'string' || typeof body.companyId === 'string') {
+            assertConsentOwner(
+              session.actor,
+              String(body.userId || session.actor.userId),
+              String(body.companyId || session.actor.companyId)
+            );
+          }
+          return syncAuthorizedHrSummaryTx(tx, {
+            actor: session.actor,
+            mentorshipId,
+            clientConsentVersion,
+            payload: body.payload,
+          });
+        }, dbOverride);
+
+        res.status(200).json({ success: true, summary: record });
+        return;
+      }
+
+      if (scope === 'personal-data') {
+        const purpose = body.purpose as PersonalConsentPurpose;
+        if (
+          purpose !== 'whatsapp_contact' &&
+          purpose !== 'birthday_greetings'
+        ) {
+          res.status(400).json({ success: false, error: 'INVALID_PURPOSE' });
+          return;
+        }
+        const clientConsentVersion = Number(body.consentVersion);
+        await withSupabaseTransaction(async (tx) => {
+          const { session } = await authenticateFromRequestTx(tx, req, now);
+          const targetUserId = String(body.userId || session.actor.userId);
+          const targetCompanyId = String(
+            body.companyId || session.actor.companyId
+          );
+          await syncAuthorizedPersonalDataTx(tx, {
+            actor: session.actor,
+            targetUserId,
+            targetCompanyId,
+            purpose,
+            clientConsentVersion,
+            payload: body.payload,
+          });
+        }, dbOverride);
+
+        res.status(200).json({ success: true });
+        return;
+      }
+    }
+
+    res.status(405).json({ success: false, error: 'METHOD_NOT_ALLOWED' });
+  } catch (error) {
+    sendErrorResponse(res, error);
+  }
+}

@@ -96,17 +96,22 @@ export interface CompanySeatUsageReport {
   excludedInactiveUsers: number;
 }
 
-export interface SeatOperationDecision {
-  allowed: boolean;
-  statusCode: 200 | 409;
-  code:
-    | 'OK'
-    | 'ROLE_DOES_NOT_CONSUME_SEAT'
-    | 'SEAT_LIMIT_REACHED'
-    | 'OVER_LIMIT_ACCEPT_BLOCKED'
-    | 'COMPANY_INACTIVE';
-  message: string;
-}
+export type SeatOperationDecision =
+  | {
+      allowed: true;
+      statusCode: 200;
+      code: 'OK' | 'ROLE_DOES_NOT_CONSUME_SEAT';
+      message: string;
+    }
+  | {
+      allowed: false;
+      statusCode: 409;
+      code:
+        | 'SEAT_LIMIT_REACHED'
+        | 'OVER_LIMIT_ACCEPT_BLOCKED'
+        | 'COMPANY_INACTIVE';
+      message: string;
+    };
 
 export interface DbActorContext {
   userId: string;
