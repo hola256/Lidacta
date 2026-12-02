@@ -4541,6 +4541,159 @@ function sanitizeWhatsapp(raw?: any): string {
   return hasPlus ? `+${digits}` : digits;
 }
 
+const KNOWN_SERVER_COMPANIES: Record<string, string> = {
+  comp_nexus: 'Industrias Nexus Automotriz',
+  comp_nova: 'Retail Nova Grupo Comercial',
+};
+
+function resolveServerCompany(params: {
+  companyId?: unknown;
+  companyName?: unknown;
+  existingUsers?: ServerUserProfile[];
+}): { valid: true; companyId: string; companyName: string } | { valid: false; error: string } {
+  const cleanId = typeof params.companyId === 'string' ? params.companyId.trim() : '';
+  const cleanName = typeof params.companyName === 'string' ? params.companyName.trim() : '';
+
+  if (!cleanId || cleanId === 'other' || cleanId === 'comp_custom') {
+    return {
+      valid: false,
+      error: 'El identificador de empresa (companyId) es obligatorio y debe ser válido.',
+    };
+  }
+
+  if (KNOWN_SERVER_COMPANIES[cleanId]) {
+    return {
+      valid: true,
+      companyId: cleanId,
+      companyName:
+        cleanName && cleanName !== 'Empresa Sin especificar' && cleanName !== 'Empresa no resuelta'
+          ? cleanName
+          : KNOWN_SERVER_COMPANIES[cleanId],
+    };
+  }
+
+  const existingMatch = (params.existingUsers || []).find((u) => u.companyId === cleanId);
+  if (existingMatch) {
+    const existingName =
+      typeof existingMatch.companyName === 'string' ? existingMatch.companyName.trim() : '';
+    const safeExistingName =
+      existingName && existingName !== 'Lidacta Platform' && existingName !== 'Empresa Sin especificar'
+        ? existingName
+        : 'Empresa sin nombre registrado';
+    return {
+      valid: true,
+      companyId: cleanId,
+      companyName:
+        cleanName && cleanName !== 'Empresa Sin especificar' && cleanName !== 'Empresa no resuelta'
+          ? cleanName
+          : safeExistingName,
+    };
+  }
+
+  if (cleanName && cleanName !== 'Empresa Sin especificar' && cleanName !== 'Empresa no resuelta') {
+    return {
+      valid: true,
+      companyId: cleanId,
+      companyName: cleanName,
+    };
+  }
+
+  return {
+    valid: false,
+    error: `No se pudo resolver la empresa "${cleanId}" sin un nombre de empresa válido.`,
+  };
+}
+
+function resolveServerProfileCompletionCompany(params: {
+  companyId?: unknown;
+  companyName?: unknown;
+  existingUser?: ServerUserProfile | null;
+  existingUsers?: ServerUserProfile[];
+}): { valid: true; companyId: string; companyName: string } | { valid: false; error: string } {
+  const incomingId = typeof params.companyId === 'string' ? params.companyId.trim() : '';
+  const existingId =
+    params.existingUser && typeof params.existingUser.companyId === 'string'
+      ? params.existingUser.companyId.trim()
+      : '';
+  const effectiveId = incomingId || existingId;
+
+  const incomingName = typeof params.companyName === 'string' ? params.companyName.trim() : '';
+  const existingName =
+    params.existingUser && typeof params.existingUser.companyName === 'string'
+      ? params.existingUser.companyName.trim()
+      : '';
+
+  if (!effectiveId || effectiveId === 'other' || effectiveId === 'comp_custom') {
+    return {
+      valid: false,
+      error: 'No se puede completar el perfil sin un identificador de empresa (companyId) válido.',
+    };
+  }
+
+  if (KNOWN_SERVER_COMPANIES[effectiveId]) {
+    const chosenName =
+      incomingName && incomingName !== 'Empresa Sin especificar' && incomingName !== 'Empresa no resuelta'
+        ? incomingName
+        : existingName && existingName !== 'Empresa Sin especificar' && existingName !== 'Empresa no resuelta'
+        ? existingName
+        : KNOWN_SERVER_COMPANIES[effectiveId];
+    return {
+      valid: true,
+      companyId: effectiveId,
+      companyName: chosenName,
+    };
+  }
+
+  if (params.existingUser && existingId === effectiveId) {
+    const safeName =
+      incomingName && incomingName !== 'Empresa Sin especificar' && incomingName !== 'Empresa no resuelta'
+        ? incomingName
+        : existingName && existingName !== 'Empresa Sin especificar' && existingName !== 'Empresa no resuelta'
+        ? existingName
+        : 'Empresa sin nombre registrado';
+    return {
+      valid: true,
+      companyId: effectiveId,
+      companyName: safeName,
+    };
+  }
+
+  const matchedUser = (params.existingUsers || []).find((u) => u.companyId === effectiveId);
+  if (matchedUser) {
+    const matchedName =
+      typeof matchedUser.companyName === 'string' ? matchedUser.companyName.trim() : '';
+    const safeMatchedName =
+      matchedName && matchedName !== 'Lidacta Platform' && matchedName !== 'Empresa Sin especificar'
+        ? matchedName
+        : 'Empresa sin nombre registrado';
+    return {
+      valid: true,
+      companyId: effectiveId,
+      companyName:
+        incomingName && incomingName !== 'Empresa Sin especificar' && incomingName !== 'Empresa no resuelta'
+          ? incomingName
+          : safeMatchedName,
+    };
+  }
+
+  if (
+    incomingName &&
+    incomingName !== 'Empresa Sin especificar' &&
+    incomingName !== 'Empresa no resuelta'
+  ) {
+    return {
+      valid: true,
+      companyId: effectiveId,
+      companyName: incomingName,
+    };
+  }
+
+  return {
+    valid: false,
+    error: `No se pudo resolver la empresa "${effectiveId}" para completar el perfil.`,
+  };
+}
+
 // POST /api/user/complete-profile - Persistently mark profile as complete across PC, Mobile, Incognito (Permanent UPSERT)
 app.post('/api/user/complete-profile', (req: Request, res: Response) => {
   try {
@@ -4579,14 +4732,13 @@ app.post('/api/user/complete-profile', (req: Request, res: Response) => {
     const rawDate = birthDate || fechaNacimiento || req.body.dateOfBirth;
     const sanitizedBirthDate = parseFlexibleBirthDate(rawDate);
 
-    // 4. Defaults for optional/required fields to prevent schema breakage
-    const sanitizedCompanyName = String(companyName || req.body.empresa || req.body.company || '').trim() || 'Empresa Sin especificar';
+    // 4. Sanitization of core identity fields (no silent company substitution)
+    const rawIncomingCompanyName = String(companyName || req.body.empresa || req.body.company || '').trim();
     const sanitizedArea = String(area !== undefined && area !== null ? area : (req.body.departamento || req.body.areaDepartamento || '')).trim() || 'Sin especificar';
     const sanitizedPosition = String(position !== undefined && position !== null ? position : (req.body.puesto || req.body.cargo || '')).trim() || 'Sin especificar';
     const sanitizedName = String(name || '').trim() || 'Usuario Lidacta';
     const sanitizedEmail = String(email || '').trim().toLowerCase();
     const sanitizedRole = (role === 'admin' || role === 'hr' || role === 'leader') ? role : 'leader';
-    const sanitizedCompanyId = String(companyId || 'comp_custom');
 
     // UPSERT: Find existing record by id or email
     let targetIndex = -1;
@@ -4599,18 +4751,33 @@ app.post('/api/user/complete-profile', (req: Request, res: Response) => {
       );
     }
 
+    const companyResolution = resolveServerProfileCompletionCompany({
+      companyId,
+      companyName: rawIncomingCompanyName,
+      existingUser: targetIndex !== -1 ? serverUsers[targetIndex] : null,
+      existingUsers: serverUsers,
+    });
+
+    if (!companyResolution.valid) {
+      return res.status(400).json({
+        success: false,
+        error: companyResolution.error,
+        message: companyResolution.error,
+      });
+    }
+
     let savedUser: ServerUserProfile;
 
     if (targetIndex === -1) {
-      // INSERT: Permanent creation in central database
+      // INSERT: Permanent creation in central database with validated company relation
       const newId = userId || `user_${Date.now()}`;
       savedUser = {
         id: newId,
         name: sanitizedName,
         email: sanitizedEmail || `${newId}@lidacta.com`,
         role: sanitizedRole,
-        companyId: sanitizedCompanyId,
-        companyName: sanitizedCompanyName,
+        companyId: companyResolution.companyId,
+        companyName: companyResolution.companyName,
         position: sanitizedPosition,
         area: sanitizedArea,
         birthDate: sanitizedBirthDate,
@@ -4625,15 +4792,15 @@ app.post('/api/user/complete-profile', (req: Request, res: Response) => {
       serverUsers.unshift(savedUser);
       console.log(`[LIDACTA USERS UPSERT-INSERT] User permanently created and completed: ${savedUser.name} (${savedUser.email})`);
     } else {
-      // UPDATE: In-place update of user fields
+      // UPDATE: In-place update of user fields preserving validated companyId
       const current = serverUsers[targetIndex];
       savedUser = {
         ...current,
         name: sanitizedName !== 'Usuario Lidacta' ? sanitizedName : (current.name || sanitizedName),
         email: sanitizedEmail || current.email,
         role: current.role || sanitizedRole,
-        companyId: current.companyId || sanitizedCompanyId,
-        companyName: sanitizedCompanyName !== 'Empresa Sin especificar' ? sanitizedCompanyName : (current.companyName || sanitizedCompanyName),
+        companyId: current.companyId || companyResolution.companyId,
+        companyName: companyResolution.companyName,
         area: sanitizedArea,
         position: sanitizedPosition,
         birthDate: sanitizedBirthDate,
@@ -4660,44 +4827,11 @@ app.post('/api/user/complete-profile', (req: Request, res: Response) => {
     });
   } catch (error: any) {
     console.error('Error completing profile centrally (UPSERT):', error);
-    // Guaranteed HTTP 200 fallback: construct valid user, persist safely and respond with 200 OK
-    const fallbackUser: ServerUserProfile = {
-      id: req.body?.userId || `user_${Date.now()}`,
-      name: req.body?.name || 'Usuario Lidacta',
-      email: (req.body?.email || 'usuario@lidacta.com').trim().toLowerCase(),
-      role: (req.body?.role === 'admin' || req.body?.role === 'hr' || req.body?.role === 'leader') ? req.body.role : 'leader',
-      companyId: req.body?.companyId || 'comp_custom',
-      companyName: req.body?.companyName || 'Empresa Sin especificar',
-      position: req.body?.position || 'Líder Operativo',
-      area: req.body?.area || 'Sin especificar',
-      birthDate: parseFlexibleBirthDate(req.body?.birthDate || req.body?.fechaNacimiento),
-      directReports: parseInt(String(req.body?.personasACargo || req.body?.directReports || '0'), 10) || 0,
-      whatsapp: sanitizeWhatsapp(req.body?.whatsapp),
-      status: 'active',
-      isProfileCompleted: true,
-      isProfileComplete: true,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-
-    try {
-      const existingIdx = serverUsers.findIndex((u) => u.id === fallbackUser.id || (fallbackUser.email && u.email.toLowerCase() === fallbackUser.email.toLowerCase()));
-      if (existingIdx !== -1) {
-        serverUsers[existingIdx] = { ...serverUsers[existingIdx], ...fallbackUser };
-      } else {
-        serverUsers.unshift(fallbackUser);
-      }
-      writePersistentUsers(serverUsers);
-    } catch (persistErr) {
-      console.warn('[SERVER DB] Fallback disk write warning:', persistErr);
-    }
-
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-    return res.status(200).json({
-      success: true,
-      message: 'Perfil completado exitosamente y persistido en la Base de Datos Central.',
-      user: fallbackUser,
-      users: serverUsers,
+    return res.status(500).json({
+      success: false,
+      error: error?.message || 'Error interno al completar el perfil.',
+      message: error?.message || 'Error interno al completar el perfil.',
     });
   }
 });
@@ -4753,6 +4887,7 @@ function generateWelcomeEmailHtml(user: ServerUserProfile): string {
 }
 
 function generateProfileInviteEmailHtml(user: ServerUserProfile, directUrl: string): string {
+  const displayCompanyName = (user.companyName || '').trim() || 'tu organización';
   return `<!DOCTYPE html>
 <html lang="es">
 <head>
@@ -4772,7 +4907,7 @@ function generateProfileInviteEmailHtml(user: ServerUserProfile, directUrl: stri
         <span style="display: inline-block; padding: 4px 12px; background-color: #FFD3BF; color: #BF3A1B; border-radius: 20px; font-size: 11px; font-weight: 700; text-transform: uppercase; margin-bottom: 12px;">Paso Requerido</span>
         <h2 style="font-size: 20px; color: #2D1B4E; margin: 0 0 16px 0; font-weight: 700;">¡Hola ${user.name}!</h2>
         <p style="font-size: 14px; line-height: 1.6; color: #4A3F55; margin: 0 0 16px 0;">
-          La administración de <strong>${user.companyName}</strong> te ha invitado a formar parte del programa directivo en <strong>Lidacta</strong>.
+          La administración de <strong>${displayCompanyName}</strong> te ha invitado a formar parte del programa directivo en <strong>Lidacta</strong>.
         </p>
         <p style="font-size: 14px; line-height: 1.6; color: #4A3F55; margin: 0 0 20px 0;">
           Para habilitar tu acceso seguro y comenzar tu proceso de acompañamiento directivo personalizado, por favor ingresa al siguiente enlace y completa los datos de tu entorno operativo (Área, Puesto, WhatsApp y Personas a Cargo):
@@ -4780,7 +4915,7 @@ function generateProfileInviteEmailHtml(user: ServerUserProfile, directUrl: stri
         <div style="background-color: #FFF7EF; border: 1px solid #EADBCE; padding: 18px; border-radius: 12px; margin: 0 0 24px 0; text-align: left;">
           <p style="font-size: 13px; font-weight: 700; color: #2D1B4E; margin: 0 0 6px 0;">📋 Tus datos de acceso:</p>
           <p style="font-size: 13px; color: #4A3F55; margin: 0 0 4px 0;">• <strong>Usuario:</strong> ${user.email}</p>
-          <p style="font-size: 13px; color: #4A3F55; margin: 0;">• <strong>Empresa:</strong> ${user.companyName}</p>
+          <p style="font-size: 13px; color: #4A3F55; margin: 0;">• <strong>Empresa:</strong> ${displayCompanyName}</p>
         </div>
         <div style="text-align: center; margin: 28px 0 20px 0;">
           <a href="${directUrl}" style="background-color: #F7B538; color: #2D1B4E; padding: 14px 28px; font-size: 14px; font-weight: 800; text-decoration: none; border-radius: 12px; display: inline-block; box-shadow: 0 4px 12px rgba(247, 181, 56, 0.35);">
@@ -4939,7 +5074,7 @@ async function sendTransactionalEmail(options: {
     id: notifId,
     recipientRole: options.recipientRole || 'leader',
     recipientUserId: options.recipientUserId,
-    companyId: options.companyId || 'comp_nexus',
+    companyId: options.companyId || '',
     title: options.title || options.subject,
     message: options.message || options.text.slice(0, 150),
     type: (options.type as any) || 'registration',
@@ -4983,52 +5118,88 @@ async function sendWelcomeEmail(user: ServerUserProfile): Promise<{ realSent: bo
   });
 }
 
-async function sendProfileInviteEmail(user: ServerUserProfile, inviteUrl?: string): Promise<{ realSent: boolean; emailId?: string; deliveryNote?: string }> {
+function buildProfileInviteEmailContent(user: ServerUserProfile, inviteUrl?: string) {
   const subject = `Te invitan a completar tu perfil en Lidacta`;
   let directUrl = inviteUrl || 'https://ais-dev-5pctfozdv244x3okeqjryq-710027895954.us-east1.run.app';
   if (!directUrl.includes('/complete-profile')) {
     directUrl = `${directUrl.replace(/\/+$/, '')}/complete-profile`;
   }
-  const text = `¡Hola ${user.name}!\n\nLa administración de ${user.companyName} te ha invitado a formar parte del programa directivo en Lidacta.\n\nPara habilitar tu acceso seguro y comenzar tu proceso de acompañamiento directivo personalizado, por favor ingresa al siguiente enlace y completa los datos de tu entorno operativo (Área, Puesto, WhatsApp y Personas a Cargo):\n\n${directUrl}\n\nDatos de acceso:\nUsuario: ${user.email}\nEmpresa: ${user.companyName}\n\nEl contenido de tus conversaciones es privado y confidencial.\nPuedes responder directamente a este correo o escribir a hola@lidacta.com para resolver cualquier inquietud.\n\nAtentamente,\nEl Equipo de Lidacta`;
-  const html = generateProfileInviteEmailHtml(user, directUrl);
+  const displayCompanyName = (user.companyName || '').trim() || 'tu organización';
+  const normalizedUser: ServerUserProfile = {
+    ...user,
+    companyName: displayCompanyName,
+  };
+  const text = `¡Hola ${normalizedUser.name}!\n\nLa administración de ${displayCompanyName} te ha invitado a formar parte del programa directivo en Lidacta.\n\nPara habilitar tu acceso seguro y comenzar tu proceso de acompañamiento directivo personalizado, por favor ingresa al siguiente enlace y completa los datos de tu entorno operativo (Área, Puesto, WhatsApp y Personas a Cargo):\n\n${directUrl}\n\nDatos de acceso:\nUsuario: ${normalizedUser.email}\nEmpresa: ${displayCompanyName}\n\nEl contenido de tus conversaciones es privado y confidencial.\nPuedes responder directamente a este correo o escribir a hola@lidacta.com para resolver cualquier inquietud.\n\nAtentamente,\nEl Equipo de Lidacta`;
+  const html = generateProfileInviteEmailHtml(normalizedUser, directUrl);
+  return { subject, directUrl, displayCompanyName, normalizedUser, text, html };
+}
+
+function resolveServerInviteTargetUser(params: {
+  body: Record<string, any>;
+  existingUsers: ServerUserProfile[];
+}): ServerUserProfile {
+  const body = params.body || {};
+  const { userId, email } = body;
+  const matched = params.existingUsers.find(
+    (u) =>
+      (userId && u.id === userId) ||
+      (email && u.email.toLowerCase() === String(email).trim().toLowerCase())
+  );
+
+  if (!matched) {
+    const inviteCompanyId = typeof body.companyId === 'string' ? body.companyId.trim() : '';
+    const inviteCompanyName =
+      (typeof body.companyName === 'string' ? body.companyName.trim() : '') ||
+      (inviteCompanyId && KNOWN_SERVER_COMPANIES[inviteCompanyId]) ||
+      'tu organización';
+    return {
+      id: userId || `user_${Date.now()}`,
+      name: body.name || 'Líder Lidacta',
+      email: email || 'usuario@lidacta.com',
+      role: body.role || 'leader',
+      companyId: inviteCompanyId,
+      companyName: inviteCompanyName,
+      position: body.position || 'Líder Operativo',
+      createdAt: new Date().toISOString(),
+    };
+  }
+
+  if (!(matched.companyName || '').trim()) {
+    return {
+      ...matched,
+      companyName: 'tu organización',
+    };
+  }
+
+  return matched;
+}
+
+async function sendProfileInviteEmail(user: ServerUserProfile, inviteUrl?: string): Promise<{ realSent: boolean; emailId?: string; deliveryNote?: string }> {
+  const { subject, normalizedUser, text, html } = buildProfileInviteEmailContent(user, inviteUrl);
 
   return sendTransactionalEmail({
-    to: user.email,
+    to: normalizedUser.email,
     subject,
     html,
     text,
     replyTo: 'hola@lidacta.com',
-    recipientRole: user.role,
-    recipientUserId: user.id,
-    companyId: user.companyId,
+    recipientRole: normalizedUser.role,
+    recipientUserId: normalizedUser.id,
+    companyId: normalizedUser.companyId,
     type: 'registration',
-    title: `Invitación para completar perfil enviada a ${user.name}`,
-    message: `Se envió un correo a ${user.email} con el enlace directo para completar su perfil de liderazgo.`,
+    title: `Invitación para completar perfil enviada a ${normalizedUser.name}`,
+    message: `Se envió un correo a ${normalizedUser.email} con el enlace directo para completar su perfil de liderazgo.`,
   });
 }
 
 async function handleProfileInviteRequest(req: Request, res: Response) {
   try {
-    const { userId, email, inviteUrl } = req.body;
+    const { inviteUrl } = req.body || {};
     serverUsers = readPersistentUsers();
-    let targetUser = serverUsers.find(
-      (u) =>
-        (userId && u.id === userId) ||
-        (email && u.email.toLowerCase() === String(email).trim().toLowerCase())
-    );
-
-    if (!targetUser) {
-      targetUser = {
-        id: userId || `user_${Date.now()}`,
-        name: req.body.name || 'Líder Lidacta',
-        email: email || 'usuario@lidacta.com',
-        role: req.body.role || 'leader',
-        companyId: req.body.companyId || 'comp_nexus',
-        companyName: req.body.companyName || 'Industrias Nexus Automotriz',
-        position: req.body.position || 'Líder Operativo',
-        createdAt: new Date().toISOString(),
-      };
-    }
+    const targetUser = resolveServerInviteTargetUser({
+      body: req.body || {},
+      existingUsers: serverUsers,
+    });
 
     // Despacho síncrono garantizado con await directo
     console.log(`[LIDACTA MAILING 📧] Despachando invitación de perfil para ${targetUser.email}...`);
@@ -5089,8 +5260,20 @@ app.post('/api/users', async (req: Request, res: Response) => {
     }
 
     const validRole = (role === 'admin' || role === 'hr' || role === 'leader') ? role : 'leader';
-    const effectiveCompanyId = companyId || 'comp_nexus';
-    const effectiveCompanyName = companyName || 'Industrias Nexus Automotriz';
+    const companyResolution = resolveServerCompany({
+      companyId,
+      companyName,
+      existingUsers: serverUsers,
+    });
+    if (!companyResolution.valid) {
+      return res.status(400).json({
+        success: false,
+        error: companyResolution.error,
+        message: companyResolution.error,
+      });
+    }
+    const effectiveCompanyId = companyResolution.companyId;
+    const effectiveCompanyName = companyResolution.companyName;
 
     // Profiles for leaders and HR are strictly uncompleted on initial registration until onboarding form is submitted
     const isCompletedExplicit =
@@ -5221,8 +5404,20 @@ app.post('/api/register', async (req: Request, res: Response) => {
     }
 
     const validRole = (role === 'admin' || role === 'hr' || role === 'leader') ? role : 'leader';
-    const effectiveCompanyId = companyId || 'comp_nexus';
-    const effectiveCompanyName = companyName || 'Industrias Nexus Automotriz';
+    const companyResolution = resolveServerCompany({
+      companyId,
+      companyName,
+      existingUsers: serverUsers,
+    });
+    if (!companyResolution.valid) {
+      return res.status(400).json({
+        success: false,
+        error: companyResolution.error,
+        message: companyResolution.error,
+      });
+    }
+    const effectiveCompanyId = companyResolution.companyId;
+    const effectiveCompanyName = companyResolution.companyName;
 
     const newUser: ServerUserProfile = {
       id: `user_${Date.now()}`,
@@ -5386,13 +5581,37 @@ app.put('/api/users/:id', (req: Request, res: Response) => {
       }
     }
 
+    let resolvedCompanyId = current.companyId;
+    let resolvedCompanyName = current.companyName;
+
+    if (companyId !== undefined) {
+      const companyResolution = resolveServerCompany({
+        companyId,
+        companyName: companyName !== undefined ? companyName : current.companyName,
+        existingUsers: serverUsers,
+      });
+      if (!companyResolution.valid) {
+        return res.status(400).json({
+          success: false,
+          message: companyResolution.error,
+        });
+      }
+      resolvedCompanyId = companyResolution.companyId;
+      resolvedCompanyName = companyResolution.companyName;
+    } else if (companyName !== undefined) {
+      const cleanUpdatedName = String(companyName).trim();
+      if (cleanUpdatedName && cleanUpdatedName !== 'Empresa Sin especificar') {
+        resolvedCompanyName = cleanUpdatedName;
+      }
+    }
+
     const updatedUser: ServerUserProfile = {
       ...current,
       name: name !== undefined ? String(name).trim() : current.name,
       email: email !== undefined ? String(email).trim().toLowerCase() : current.email,
       role: (role === 'admin' || role === 'hr' || role === 'leader') ? role : current.role,
-      companyId: companyId !== undefined ? String(companyId).trim() : current.companyId,
-      companyName: companyName !== undefined ? String(companyName).trim() : current.companyName,
+      companyId: resolvedCompanyId,
+      companyName: resolvedCompanyName,
       position: position !== undefined ? String(position).trim() : current.position,
       area: area !== undefined ? String(area).trim() : current.area,
       birthDate: birthDate !== undefined ? String(birthDate).trim() : current.birthDate,
@@ -5506,21 +5725,73 @@ app.post('/api/users/delete', (req: Request, res: Response) => {
   }
 });
 
+function applyServerUserUpdate(params: {
+  current: ServerUserProfile;
+  updates: Record<string, any>;
+  existingUsers: ServerUserProfile[];
+}): { valid: true; updatedUser: ServerUserProfile } | { valid: false; error: string } {
+  const { current, updates, existingUsers } = params;
+  const safeUpdates = updates && typeof updates === 'object' ? updates : {};
+  let resolvedCompanyId = current.companyId;
+  let resolvedCompanyName = current.companyName;
+
+  if (safeUpdates.companyId !== undefined) {
+    const companyResolution = resolveServerCompany({
+      companyId: safeUpdates.companyId,
+      companyName: safeUpdates.companyName !== undefined ? safeUpdates.companyName : current.companyName,
+      existingUsers,
+    });
+    if (!companyResolution.valid) {
+      return {
+        valid: false,
+        error: companyResolution.error,
+      };
+    }
+    resolvedCompanyId = companyResolution.companyId;
+    resolvedCompanyName = companyResolution.companyName;
+  } else if (safeUpdates.companyName !== undefined) {
+    const cleanUpdatedName = String(safeUpdates.companyName).trim();
+    if (cleanUpdatedName && cleanUpdatedName !== 'Empresa Sin especificar') {
+      resolvedCompanyName = cleanUpdatedName;
+    }
+  }
+
+  return {
+    valid: true,
+    updatedUser: {
+      ...current,
+      ...safeUpdates,
+      companyId: resolvedCompanyId,
+      companyName: resolvedCompanyName,
+      updatedAt: new Date().toISOString(),
+    },
+  };
+}
+
 // POST /api/users/update - Central user profile updates
 app.post('/api/users/update', (req: Request, res: Response) => {
   try {
     serverUsers = readPersistentUsers();
-    const { userId, updates } = req.body;
+    const { userId, updates } = req.body || {};
+    const safeUpdates = updates && typeof updates === 'object' ? updates : {};
     const targetIndex = serverUsers.findIndex((u) => u.id === userId);
     if (targetIndex === -1) {
       return res.status(404).json({ success: false, message: 'Usuario no encontrado' });
     }
 
-    serverUsers[targetIndex] = {
-      ...serverUsers[targetIndex],
-      ...updates,
-      updatedAt: new Date().toISOString(),
-    };
+    const updateResult = applyServerUserUpdate({
+      current: serverUsers[targetIndex],
+      updates: safeUpdates,
+      existingUsers: serverUsers,
+    });
+    if (!updateResult.valid) {
+      return res.status(400).json({
+        success: false,
+        message: updateResult.error,
+      });
+    }
+
+    serverUsers[targetIndex] = updateResult.updatedUser;
     writePersistentUsers(serverUsers);
 
     return res.json({
@@ -5716,7 +5987,7 @@ app.post('/api/send', async (req: Request, res: Response) => {
       id: requestId,
       recipientRole: 'admin',
       recipientUserId: 'user_admin_tania',
-      companyId: req.body.companyId || 'comp_nexus',
+      companyId: req.body.companyId || '',
       title: `🚨 Solicitud de Asesoría 1:1: ${effectiveLeaderName} (Etapa ${effectiveStage})`,
       message: `${effectiveLeaderName} ha solicitado asesoría 1:1: "${effectiveMessage}"`,
       type: 'mentor_request',
@@ -5987,7 +6258,7 @@ app.post('/api/mentor/request', async (req: Request, res: Response) => {
       id: requestId,
       recipientRole: 'admin',
       recipientUserId: 'user_admin_tania',
-      companyId: req.body.companyId || 'comp_nexus',
+      companyId: req.body.companyId || '',
       title: `🚨 Solicitud de Asesoría 1:1: ${leaderName} (Etapa ${currentStage})`,
       message: `${leaderName} (${companyName || 'Empresa'}) ha solicitado hablar con ${targetAdminName} para el caso "${caseTitle}". Motivo: "${reasonText}"`,
       type: 'mentor_request',
@@ -6153,4 +6424,9 @@ if (isMainModule) {
   startServer();
 }
 
-export { app };
+export {
+  app,
+  applyServerUserUpdate,
+  resolveServerInviteTargetUser,
+  buildProfileInviteEmailContent,
+};

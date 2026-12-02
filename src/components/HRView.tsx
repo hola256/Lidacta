@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { useLidacta } from '../context/LidactaContext';
+import { resolveCompanyContext } from '../utils/companyContext';
 import {
   ShieldCheck,
   Users,
@@ -30,8 +31,13 @@ export const HRView: React.FC = () => {
     (m) => !m.isTestSession && m.companyId === currentUser.companyId
   );
 
-  const currentCompany =
-    companies.find((c) => c.id === currentUser.companyId) || companies[0];
+  const companyResolution = resolveCompanyContext({
+    companyId: currentUser.companyId,
+    companyName: currentUser.companyName,
+    companies,
+  });
+  const currentCompany = companyResolution.company;
+  const companyDisplayName = companyResolution.displayName;
 
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedThemeFilter, setSelectedThemeFilter] = useState('all');
@@ -78,7 +84,7 @@ export const HRView: React.FC = () => {
                 Panel de Recursos Humanos
               </span>
               <span className="text-xs text-[#4A3F55]/70">·</span>
-              <span className="text-xs font-semibold text-[#2D1B4E]">{currentCompany.name}</span>
+              <span className="text-xs font-semibold text-[#2D1B4E]">{companyDisplayName}</span>
             </div>
             <h1 className="font-heading font-extrabold text-xl sm:text-2xl text-[#2D1B4E]">
               Indicadores de Liderazgo, Uso e Impacto
@@ -98,6 +104,23 @@ export const HRView: React.FC = () => {
           </div>
         </div>
 
+        {companyResolution.status === 'unresolved' && (
+          <div
+            role="status"
+            className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-start gap-3 text-xs text-amber-950"
+          >
+            <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <p className="font-bold">
+                Contexto organizacional no resuelto en el catálogo local ({companyResolution.preservedCompanyId || 'sin ID'})
+              </p>
+              <p className="text-amber-900/80">
+                Se conserva tu identificador original de empresa ({companyDisplayName}) y el aislamiento estricto de datos sin asignar otra organización.
+              </p>
+            </div>
+          </div>
+        )}
+
         {/* KPI Cards: The Primary 3 Key Health Metrics */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
           <div className="p-4 sm:p-5 bg-white border border-[#493447]/10 rounded-2xl shadow-xs space-y-2">
@@ -111,7 +134,7 @@ export const HRView: React.FC = () => {
             {registeredLeadersCount}
           </div>
           <p className="text-[11px] text-[#4A3F55]/70">
-            En {currentCompany.name}
+            En {companyDisplayName}
           </p>
         </div>
 
@@ -408,7 +431,7 @@ export const HRView: React.FC = () => {
           <div className="flex items-center gap-2">
             <Users className="w-4 h-4 text-[#BF3A1B]" />
             <h3 className="font-heading font-bold text-base text-[#2D1B4E]">
-              I & II. Censo de Líderes Registrados en {currentCompany.name}
+              I & II. Censo de Líderes Registrados en {companyDisplayName}
             </h3>
           </div>
           <span className="text-xs text-[#4A3F55]/70 tabular-nums">{companyUsers.length} líderes</span>

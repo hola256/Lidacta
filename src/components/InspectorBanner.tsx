@@ -35,6 +35,7 @@ export const InspectorBanner: React.FC = () => {
   const [stage6Scenario, setStage6Scenario] =
     useState<ActionPlanExecutionStatus>('pending_verification');
   const [isLaunching, setIsLaunching] = useState(false);
+  const [roleSwitchError, setRoleSwitchError] = useState<string | null>(null);
 
   if (!isImpersonating) return null;
 
@@ -46,6 +47,7 @@ export const InspectorBanner: React.FC = () => {
 
   const handleLaunchQuickTest = async () => {
     setIsLaunching(true);
+    setRoleSwitchError(null);
     try {
       await createTestSessionAtStage(selectedStage, stage6Scenario);
       setIsQaLauncherOpen(false);
@@ -121,7 +123,17 @@ export const InspectorBanner: React.FC = () => {
           {/* Switch to Opposite Role */}
           <button
             type="button"
-            onClick={() => impersonateRole(targetOppositeRole)}
+            onClick={() => {
+              const res = impersonateRole(targetOppositeRole);
+              if (res.success) {
+                setRoleSwitchError(null);
+              } else {
+                setRoleSwitchError(
+                  res.message ||
+                    `El perfil semilla de ${isHR ? 'líder' : 'RH'} no está disponible y no se pudo cargar la vista de simulación.`
+                );
+              }
+            }}
             className="min-h-[32px] px-2.5 py-1 bg-white/10 hover:bg-white/20 text-[#FFF7EF] hover:text-white border border-white/20 rounded-lg text-[11px] font-semibold transition-all cursor-pointer flex items-center gap-1 active:scale-95 shadow-xs"
             title={`Cambiar vista instantáneamente a ${targetOppositeLabel}`}
           >
@@ -144,7 +156,10 @@ export const InspectorBanner: React.FC = () => {
           {/* Exit Inspector Mode & Return to Admin Dashboard */}
           <button
             type="button"
-            onClick={stopImpersonation}
+            onClick={() => {
+              setRoleSwitchError(null);
+              stopImpersonation();
+            }}
             className="min-h-[32px] px-3 py-1 bg-linear-to-r from-[#F7B538] to-[#FF8C42] hover:from-[#f5a91e] hover:to-[#ff7b29] text-[#2D1B4E] font-heading font-extrabold text-xs rounded-lg transition-all cursor-pointer flex items-center gap-1.5 shadow-md hover:shadow-lg active:scale-95"
             title="Regresar al Panel de Administradora de Tania Padierna"
           >
@@ -153,6 +168,23 @@ export const InspectorBanner: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {roleSwitchError && (
+        <div
+          role="alert"
+          className="bg-red-950/70 border border-red-400/60 text-[#FFD3BF] rounded-lg px-3 py-1.5 text-xs flex items-center justify-between gap-2"
+        >
+          <span>{roleSwitchError}</span>
+          <button
+            type="button"
+            onClick={() => setRoleSwitchError(null)}
+            className="text-white/70 hover:text-white font-bold cursor-pointer shrink-0"
+            aria-label="Cerrar aviso de simulación"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       {/* Collapsible Quick QA Generator Bar */}
       {isQaLauncherOpen && (

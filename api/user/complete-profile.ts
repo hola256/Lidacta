@@ -5,7 +5,7 @@ import { Resend } from 'resend';
 function generateInviteEmailHtml(user: { name: string; email: string; companyName?: string }, directUrl: string): string {
   const currentYear = new Date().getFullYear();
   const userName = user.name || 'Líder Lidacta';
-  const company = user.companyName || 'Industrias Nexus Automotriz';
+  const company = (user.companyName || '').trim() || 'tu organización';
 
   return `<!DOCTYPE html>
 <html lang="es">
@@ -81,6 +81,101 @@ interface UserProfile {
   createdAt: string;
   password?: string;
   status?: 'active' | 'inactive';
+}
+
+const KNOWN_COMPANY_NAMES: Record<string, string> = {
+  comp_nexus: 'Industrias Nexus Automotriz',
+  comp_nova: 'Retail Nova Grupo Comercial',
+};
+
+export function resolveCompleteProfileCompany(params: {
+  companyId?: unknown;
+  companyName?: unknown;
+  existingUser?: UserProfile | null;
+  existingUsers?: UserProfile[];
+}): { valid: true; companyId: string; companyName: string } | { valid: false; error: string } {
+  const incomingId = typeof params.companyId === 'string' ? params.companyId.trim() : '';
+  const existingId =
+    params.existingUser && typeof params.existingUser.companyId === 'string'
+      ? params.existingUser.companyId.trim()
+      : '';
+  const effectiveId = incomingId || existingId;
+
+  const incomingName = typeof params.companyName === 'string' ? params.companyName.trim() : '';
+  const existingName =
+    params.existingUser && typeof params.existingUser.companyName === 'string'
+      ? params.existingUser.companyName.trim()
+      : '';
+
+  if (!effectiveId || effectiveId === 'other' || effectiveId === 'comp_custom') {
+    return {
+      valid: false,
+      error: 'No se puede completar el perfil sin un identificador de empresa (companyId) válido.',
+    };
+  }
+
+  if (KNOWN_COMPANY_NAMES[effectiveId]) {
+    const chosenName =
+      incomingName && incomingName !== 'Empresa Sin especificar'
+        ? incomingName
+        : existingName && existingName !== 'Empresa Sin especificar'
+        ? existingName
+        : KNOWN_COMPANY_NAMES[effectiveId];
+    return {
+      valid: true,
+      companyId: effectiveId,
+      companyName: chosenName,
+    };
+  }
+
+  if (params.existingUser && existingId === effectiveId) {
+    const safeName =
+      incomingName && incomingName !== 'Empresa Sin especificar'
+        ? incomingName
+        : existingName && existingName !== 'Empresa Sin especificar'
+        ? existingName
+        : 'Empresa sin nombre registrado';
+    return {
+      valid: true,
+      companyId: effectiveId,
+      companyName: safeName,
+    };
+  }
+
+  const matchedUser = (params.existingUsers || []).find((u) => u.companyId === effectiveId);
+  if (matchedUser) {
+    const matchedName =
+      typeof matchedUser.companyName === 'string' ? matchedUser.companyName.trim() : '';
+    const safeMatchedName =
+      matchedName && matchedName !== 'Lidacta Platform' && matchedName !== 'Empresa Sin especificar'
+        ? matchedName
+        : 'Empresa sin nombre registrado';
+    return {
+      valid: true,
+      companyId: effectiveId,
+      companyName:
+        incomingName && incomingName !== 'Empresa Sin especificar'
+          ? incomingName
+          : safeMatchedName,
+    };
+  }
+
+  if (
+    incomingName &&
+    incomingName !== 'Empresa Sin especificar' &&
+    incomingName !== 'Empresa no resuelta'
+  ) {
+    return {
+      valid: true,
+      companyId: effectiveId,
+      companyName: incomingName,
+    };
+  }
+
+  return {
+    valid: false,
+    error: `No se pudo resolver la empresa "${effectiveId}" para completar el perfil.`,
+  };
 }
 
 const DEFAULT_USERS: UserProfile[] = [
@@ -349,7 +444,12 @@ export default async function handler(req: any, res: any) {
     if (body?.action === 'invite' || body?.action === 'send_invite' || body?.sendInvite === true) {
       const cleanEmail = (body.email || body.to || '').trim().toLowerCase();
       const cleanName = (body.name || '').trim() || 'Líder Lidacta';
-      const compName = (body.companyName || '').trim() || 'Industrias Nexus Automotriz';
+      const rawInviteCompName = (body.companyName || '').trim();
+      const rawInviteCompId = (body.companyId || '').trim();
+      const compName =
+        rawInviteCompName ||
+        (rawInviteCompId ? KNOWN_COMPANY_NAMES[rawInviteCompId] || '' : '') ||
+        'tu organización';
       const rawInviteUrl = (body.inviteUrl || '').trim();
 
       if (!cleanEmail || !cleanEmail.includes('@')) {
@@ -428,7 +528,7 @@ export default async function handler(req: any, res: any) {
       }
     }
 
-    const { userId, email, companyName, area, birthDate, directReports, whatsapp, position } = body || {};
+    const { userId, email, companyId, companyName, area, birthDate, directReports, whatsapp, position } = body || {};
 
     const { users } = await loadUsers();
     const cleanEmail = (email || '').trim().toLowerCase();
@@ -438,9 +538,24 @@ export default async function handler(req: any, res: any) {
     );
 
     if (targetIdx !== -1) {
+      const companyResolution = resolveCompleteProfileCompany({
+        companyId,
+        companyName,
+        existingUser: users[targetIdx],
+        existingUsers: users,
+      });
+      if (!companyResolution.valid) {
+        return res.status(400).json({
+          success: false,
+          error: companyResolution.error,
+          message: companyResolution.error,
+        });
+      }
+
       users[targetIdx] = {
         ...users[targetIdx],
-        companyName: companyName ? companyName.trim() : users[targetIdx].companyName,
+        companyId: companyResolution.companyId,
+        companyName: companyResolution.companyName,
         position: position ? position.trim() : users[targetIdx].position,
         area: area !== undefined ? area.trim() : users[targetIdx].area,
         birthDate: birthDate ? birthDate.trim() : users[targetIdx].birthDate,
@@ -464,14 +579,27 @@ export default async function handler(req: any, res: any) {
       });
     }
 
-    // Fallback if user was newly created in memory
-    const fallbackUser: UserProfile = {
+    const fallbackCompany = resolveCompleteProfileCompany({
+      companyId,
+      companyName,
+      existingUser: null,
+      existingUsers: users,
+    });
+    if (!fallbackCompany.valid) {
+      return res.status(400).json({
+        success: false,
+        error: fallbackCompany.error,
+        message: fallbackCompany.error,
+      });
+    }
+
+    const newCompletedUser: UserProfile = {
       id: userId || `user_${Date.now()}`,
       name: body?.name?.trim() || 'Usuario Lidacta',
       email: cleanEmail || 'usuario@lidacta.com',
       role: body?.role || 'leader',
-      companyId: body?.companyId || 'comp_custom',
-      companyName: companyName?.trim() || 'Empresa Sin especificar',
+      companyId: fallbackCompany.companyId,
+      companyName: fallbackCompany.companyName,
       position: position?.trim() || 'Líder Operativo',
       area: area?.trim() || 'Operaciones',
       birthDate: birthDate?.trim() || '1990-01-01',
@@ -483,7 +611,7 @@ export default async function handler(req: any, res: any) {
       status: 'active',
     };
 
-    users.unshift(fallbackUser);
+    users.unshift(newCompletedUser);
     try {
       await persistUsers(users);
     } catch {}
@@ -491,7 +619,7 @@ export default async function handler(req: any, res: any) {
     return res.status(200).json({
       success: true,
       message: 'Perfil completado exitosamente.',
-      user: fallbackUser,
+      user: newCompletedUser,
       users,
     });
   } catch (err: any) {

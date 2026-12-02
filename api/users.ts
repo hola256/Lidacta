@@ -25,6 +25,67 @@ export interface UserProfile {
   status?: 'active' | 'inactive';
 }
 
+const KNOWN_COMPANY_NAMES: Record<string, string> = {
+  comp_nexus: 'Industrias Nexus Automotriz',
+  comp_nova: 'Retail Nova Grupo Comercial',
+};
+
+export function resolveUsersEndpointCompany(params: {
+  companyId?: unknown;
+  companyName?: unknown;
+  existingUsers?: UserProfile[];
+}): { valid: true; companyId: string; companyName: string } | { valid: false; error: string } {
+  const cleanId = typeof params.companyId === 'string' ? params.companyId.trim() : '';
+  const cleanName = typeof params.companyName === 'string' ? params.companyName.trim() : '';
+
+  if (!cleanId || cleanId === 'other' || cleanId === 'comp_custom') {
+    return {
+      valid: false,
+      error: 'El identificador de empresa (companyId) es obligatorio y debe ser válido.',
+    };
+  }
+
+  if (KNOWN_COMPANY_NAMES[cleanId]) {
+    return {
+      valid: true,
+      companyId: cleanId,
+      companyName:
+        cleanName && cleanName !== 'Empresa Sin especificar'
+          ? cleanName
+          : KNOWN_COMPANY_NAMES[cleanId],
+    };
+  }
+
+  const existingMatch = (params.existingUsers || []).find((u) => u.companyId === cleanId);
+  if (existingMatch) {
+    const existingName =
+      typeof existingMatch.companyName === 'string' ? existingMatch.companyName.trim() : '';
+    const safeExistingName =
+      existingName && existingName !== 'Lidacta Platform' && existingName !== 'Empresa Sin especificar'
+        ? existingName
+        : 'Empresa sin nombre registrado';
+    return {
+      valid: true,
+      companyId: cleanId,
+      companyName:
+        cleanName && cleanName !== 'Empresa Sin especificar' ? cleanName : safeExistingName,
+    };
+  }
+
+  if (cleanName && cleanName !== 'Empresa Sin especificar' && cleanName !== 'Empresa no resuelta') {
+    return {
+      valid: true,
+      companyId: cleanId,
+      companyName: cleanName,
+    };
+  }
+
+  return {
+    valid: false,
+    error: `No se pudo resolver la empresa "${cleanId}" sin un nombre de empresa válido.`,
+  };
+}
+
 const DEFAULT_USERS: UserProfile[] = [
   {
     id: 'user_admin_tania',
@@ -336,7 +397,7 @@ async function persistUsers(users: UserProfile[]) {
 function generateInviteEmailHtml(user: { name: string; email: string; companyName?: string }, directUrl: string): string {
   const currentYear = new Date().getFullYear();
   const userName = user.name || 'Líder Lidacta';
-  const company = user.companyName || 'Industrias Nexus Automotriz';
+  const company = (user.companyName || '').trim() || 'tu organización';
 
   return `<!DOCTYPE html>
 <html lang="es">
@@ -423,7 +484,11 @@ export default async function handler(req: any, res: any) {
     if (req.method === 'POST' && (body.action === 'invite' || body.action === 'send_invite' || body.sendInvite === true)) {
       const cleanEmail = (body.email || body.to || '').trim().toLowerCase();
       const cleanName = (body.name || '').trim() || 'Líder Lidacta';
-      const compName = (body.companyName || '').trim() || 'Industrias Nexus Automotriz';
+      const rawCompanyId = typeof body.companyId === 'string' ? body.companyId.trim() : '';
+      const compName =
+        (body.companyName || '').trim() ||
+        (rawCompanyId && KNOWN_COMPANY_NAMES[rawCompanyId]) ||
+        'tu organización';
       const rawInviteUrl = (body.inviteUrl || '').trim();
 
       if (!cleanEmail || !cleanEmail.includes('@')) {
@@ -553,9 +618,25 @@ export default async function handler(req: any, res: any) {
         return res.status(404).json({ success: false, message: 'Usuario no encontrado en la Base de Datos Central.' });
       }
 
-      const updatesToApply = body.updates || body;
+      const updatesToApply = { ...(body.updates || body) };
       delete updatesToApply.action;
       delete updatesToApply.userId;
+
+      if (updatesToApply.companyId !== undefined) {
+        const companyResolution = resolveUsersEndpointCompany({
+          companyId: updatesToApply.companyId,
+          companyName:
+            updatesToApply.companyName !== undefined
+              ? updatesToApply.companyName
+              : users[targetIndex].companyName,
+          existingUsers: users,
+        });
+        if (!companyResolution.valid) {
+          return res.status(400).json({ success: false, message: companyResolution.error });
+        }
+        updatesToApply.companyId = companyResolution.companyId;
+        updatesToApply.companyName = companyResolution.companyName;
+      }
 
       users[targetIndex] = {
         ...users[targetIndex],
@@ -581,9 +662,25 @@ export default async function handler(req: any, res: any) {
 
       const existingIndex = users.findIndex((u) => u.email.toLowerCase() === cleanEmail);
       if (existingIndex !== -1) {
+        const mergedUpdates: Record<string, any> = { ...body };
+        if (body.companyId !== undefined) {
+          const companyResolution = resolveUsersEndpointCompany({
+            companyId: body.companyId,
+            companyName:
+              body.companyName !== undefined
+                ? body.companyName
+                : users[existingIndex].companyName,
+            existingUsers: users,
+          });
+          if (!companyResolution.valid) {
+            return res.status(400).json({ success: false, message: companyResolution.error });
+          }
+          mergedUpdates.companyId = companyResolution.companyId;
+          mergedUpdates.companyName = companyResolution.companyName;
+        }
         users[existingIndex] = {
           ...users[existingIndex],
-          ...body,
+          ...mergedUpdates,
           email: cleanEmail,
         };
         await persistUsers(users);
@@ -595,13 +692,26 @@ export default async function handler(req: any, res: any) {
         });
       }
 
+      const companyResolution = resolveUsersEndpointCompany({
+        companyId: body.companyId,
+        companyName: body.companyName,
+        existingUsers: users,
+      });
+      if (!companyResolution.valid) {
+        return res.status(400).json({
+          success: false,
+          error: companyResolution.error,
+          message: companyResolution.error,
+        });
+      }
+
       const newUser: UserProfile = {
         id: body.id || `user_${Date.now()}`,
         name: body.name?.trim() || 'Nuevo Usuario',
         email: cleanEmail,
         role: body.role || 'leader',
-        companyId: body.companyId || 'comp_nexus',
-        companyName: body.companyName || 'Industrias Nexus Automotriz',
+        companyId: companyResolution.companyId,
+        companyName: companyResolution.companyName,
         position: body.position || 'Líder Operativo',
         area: body.area || '',
         birthDate: body.birthDate || '',

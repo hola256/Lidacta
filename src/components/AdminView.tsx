@@ -3,6 +3,7 @@ import { useLidacta } from '../context/LidactaContext';
 import { ActionPlanExecutionStatus, CompanyContext, MentorshipSession, StageNumber, UserProfile } from '../types/lidacta';
 import { INTERNAL_LIBRARY_CATALOG, EXTERNAL_SOURCES_CATALOG } from '../data/mockData';
 import { AddUserModal, EditUserModal, DeleteUserModal, ViewUserModal } from './UserManagementModals';
+import { resolveCompanyContext } from '../utils/companyContext';
 import {
   QA_TEST_LEADER_ID,
   TEST_STAGE6_SCENARIOS,
@@ -84,6 +85,7 @@ export const AdminView: React.FC = () => {
   } = useLidacta();
 
   const [isInspectorModalOpen, setIsInspectorModalOpen] = useState(false);
+  const [inspectorRoleError, setInspectorRoleError] = useState<string | null>(null);
   const [qaSelectedStage, setQaSelectedStage] = useState<StageNumber>(1);
   const [qaStage6Scenario, setQaStage6Scenario] =
     useState<ActionPlanExecutionStatus>('pending_verification');
@@ -114,7 +116,7 @@ export const AdminView: React.FC = () => {
   const [isSimulatingAlert, setIsSimulatingAlert] = useState<boolean>(false);
   const [selectedAlertForDetail, setSelectedAlertForDetail] = useState<any | null>(null);
 
-  const [selectedCompanyId, setSelectedCompanyId] = useState<string>(companies[0]?.id || 'comp_nexus');
+  const [selectedCompanyId, setSelectedCompanyId] = useState<string>(companies[0]?.id || '');
   const [selectedMentorshipForAudit, setSelectedMentorshipForAudit] = useState<MentorshipSession | null>(null);
   const [statusFilter, setStatusFilter] = useState<'all' | 'pendiente' | 'contactado' | 'atendido'>('all');
   const [adminNoteInput, setAdminNoteInput] = useState<Record<string, string>>({});
@@ -357,6 +359,7 @@ export const AdminView: React.FC = () => {
         id: u.id,
         email: u.email,
         name: u.name,
+        companyId: u.companyId,
         companyName: u.companyName,
         role: u.role,
       });
@@ -421,7 +424,11 @@ export const AdminView: React.FC = () => {
   const [segmentTheme, setSegmentTheme] = useState<string>('all');
   const [searchLeader, setSearchLeader] = useState<string>('');
 
-  const currentCompany = companies.find((c) => c.id === selectedCompanyId) || companies[0];
+  const currentCompanyResolution = resolveCompanyContext({
+    companyId: selectedCompanyId,
+    companies,
+  });
+  const currentCompany = currentCompanyResolution.company;
 
   // Stage 0 Onboarding Form State
   const [onboardingValues, setOnboardingValues] = useState(currentCompany?.values || '');
@@ -452,6 +459,7 @@ export const AdminView: React.FC = () => {
   };
 
   const handleSaveOnboarding = () => {
+    if (!currentCompany) return;
     const competenciesList = onboardingCompetencies
       .split(',')
       .map((s) => s.trim())
@@ -471,7 +479,7 @@ export const AdminView: React.FC = () => {
   };
 
   const handleAddLink = () => {
-    if (!newLinkTitle || !newLinkUrl) return;
+    if (!currentCompany || !newLinkTitle || !newLinkUrl) return;
     const currentLinks = currentCompany.webLinks || [];
     updateCompanyContext(selectedCompanyId, {
       webLinks: [...currentLinks, { title: newLinkTitle, url: newLinkUrl }],
@@ -481,6 +489,7 @@ export const AdminView: React.FC = () => {
   };
 
   const handleAddAttachmentMock = () => {
+    if (!currentCompany) return;
     const filename = prompt('Nombre del documento / manual adjunto:', 'Guia_Liderazgo_Operativo_2026.pdf');
     if (!filename) return;
     const currentAttach = currentCompany.attachments || [];
@@ -514,9 +523,17 @@ export const AdminView: React.FC = () => {
   const uniqueThemes = Array.from(new Set(realMentorships.map((m) => m.theme).filter(Boolean)));
 
   // Analytics by company calculations
-  const companyForStats = companies.find((c) => c.id === selectedCompanyId) || companies[0];
-  const companyLeaders = allUsers.filter((u) => u.companyId === companyForStats.id && u.role === 'leader');
-  const companyCases = realMentorships.filter((m) => m.companyId === companyForStats.id);
+  const companyForStatsResolution = resolveCompanyContext({
+    companyId: selectedCompanyId,
+    companies,
+  });
+  const companyForStats = companyForStatsResolution.company;
+  const companyLeaders = companyForStats
+    ? allUsers.filter((u) => u.companyId === companyForStats.id && u.role === 'leader')
+    : [];
+  const companyCases = companyForStats
+    ? realMentorships.filter((m) => m.companyId === companyForStats.id)
+    : [];
   const uniqueUsersWhoUsed = Array.from(new Set(companyCases.map((m) => m.leaderId)));
 
   // Themes frequency
@@ -586,7 +603,10 @@ export const AdminView: React.FC = () => {
             {/* Inspector Mode / Role Simulation Button */}
             <button
               type="button"
-              onClick={() => setIsInspectorModalOpen(true)}
+              onClick={() => {
+                setInspectorRoleError(null);
+                setIsInspectorModalOpen(true);
+              }}
               title="Simular roles de Líder o Recursos Humanos y verificar modales de bienvenida"
               className="min-h-[44px] flex items-center justify-center gap-1.5 px-3.5 py-2 bg-[#F7B538]/20 hover:bg-[#F7B538]/35 text-[#2D1B4E] border border-[#F7B538]/60 rounded-xl text-xs font-heading font-extrabold transition-all shadow-xs cursor-pointer active:scale-95 shrink-0"
             >
@@ -765,6 +785,15 @@ export const AdminView: React.FC = () => {
 
           {/* Context Editor Card */}
           <div className="bg-white border border-[#493447]/10 rounded-2xl p-6 sm:p-8 shadow-xs space-y-6">
+            {!currentCompany ? (
+              <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-950 space-y-1">
+                <p className="font-bold">Empresa no resuelta en el catálogo local ({currentCompanyResolution.displayName})</p>
+                <p className="text-amber-900/80">
+                  Selecciona una empresa registrada en el catálogo para editar su contexto de Etapa Cero.
+                </p>
+              </div>
+            ) : (
+            <>
             <div className="border-b border-[#493447]/10 pb-3 flex items-center justify-between">
               <div>
                 <h2 className="font-heading font-bold text-lg text-[#2D1B4E]">
@@ -927,6 +956,8 @@ export const AdminView: React.FC = () => {
                 Guardar Contexto de Etapa Cero
               </button>
             </div>
+            </>
+            )}
           </div>
         </div>
       )}
@@ -1470,7 +1501,7 @@ export const AdminView: React.FC = () => {
             <div className="flex items-center gap-2">
               <BarChart2 className="w-5 h-5 text-[#BF3A1B]" />
               <h2 className="font-heading font-bold text-base text-[#2D1B4E]">
-                Métricas de Impacto para {companyForStats.name}
+                Métricas de Impacto para {companyForStats ? companyForStats.name : companyForStatsResolution.displayName}
               </h2>
             </div>
             <select
@@ -3620,6 +3651,22 @@ export const AdminView: React.FC = () => {
                 <h4 className="text-xs font-bold uppercase tracking-wider text-[#4A3F55]/80">
                   1. Selección Rápida por Rol
                 </h4>
+                {inspectorRoleError && (
+                  <div
+                    role="alert"
+                    className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-800 text-xs font-medium flex items-start justify-between gap-2"
+                  >
+                    <span>{inspectorRoleError}</span>
+                    <button
+                      type="button"
+                      onClick={() => setInspectorRoleError(null)}
+                      className="text-red-600 hover:text-red-900 font-bold cursor-pointer shrink-0"
+                      aria-label="Cerrar aviso"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                )}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {/* Leader Card */}
                   <div className="p-4 rounded-2xl border-2 border-[#FFD3BF] bg-[#FFF7EF]/50 hover:bg-[#FFF7EF] transition-all space-y-3 flex flex-col justify-between shadow-xs">
@@ -3642,8 +3689,16 @@ export const AdminView: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => {
-                          impersonateRole('leader');
-                          setIsInspectorModalOpen(false);
+                          const res = impersonateRole('leader');
+                          if (res.success) {
+                            setInspectorRoleError(null);
+                            setIsInspectorModalOpen(false);
+                          } else {
+                            setInspectorRoleError(
+                              res.message ||
+                                'El perfil semilla de líder no está disponible y no se pudo cargar la vista de simulación.'
+                            );
+                          }
                         }}
                         className="w-full py-2 px-3 bg-[#BF3A1B] hover:bg-[#a63216] text-white text-xs font-bold rounded-xl transition-all cursor-pointer shadow-xs active:scale-95 flex items-center justify-center gap-1.5"
                       >
@@ -3684,8 +3739,16 @@ export const AdminView: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => {
-                          impersonateRole('hr');
-                          setIsInspectorModalOpen(false);
+                          const res = impersonateRole('hr');
+                          if (res.success) {
+                            setInspectorRoleError(null);
+                            setIsInspectorModalOpen(false);
+                          } else {
+                            setInspectorRoleError(
+                              res.message ||
+                                'El perfil semilla de RH no está disponible y no se pudo cargar la vista de simulación.'
+                            );
+                          }
                         }}
                         className="w-full py-2 px-3 bg-[#2D1B4E] hover:bg-[#3D2568] text-white text-xs font-bold rounded-xl transition-all cursor-pointer shadow-xs active:scale-95 flex items-center justify-center gap-1.5"
                       >

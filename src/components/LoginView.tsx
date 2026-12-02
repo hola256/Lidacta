@@ -141,7 +141,7 @@ export const LoginView: React.FC = () => {
   const [name, setName] = useState('');
   const [role, setRole] = useState<UserRole>('leader');
   const [position, setPosition] = useState('');
-  const [companyId, setCompanyId] = useState(companies[0]?.id || 'comp_nexus');
+  const [companyId, setCompanyId] = useState(companies[0]?.id || '');
   const [customCompanyName, setCustomCompanyName] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
@@ -866,7 +866,7 @@ export const LoginView: React.FC = () => {
                     type="button"
                     onClick={() => {
                       if (companyId === 'other') {
-                        setCompanyId(companies[0]?.id || 'comp_nexus');
+                        setCompanyId(companies[0]?.id || '');
                       } else {
                         setCompanyId('other');
                       }

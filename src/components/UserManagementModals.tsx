@@ -21,6 +21,7 @@ import {
   Layers,
 } from 'lucide-react';
 import { safeString, extractErrorMessage } from '../utils/safeError';
+import { resolveCompanyContext, resolveEditableUserCompany } from '../utils/companyContext';
 
 interface AddUserModalProps {
   isOpen: boolean;
@@ -34,7 +35,7 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, com
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [role, setRole] = useState<UserRole>('leader');
-  const [companyId, setCompanyId] = useState(companies[0]?.id || 'comp_nexus');
+  const [companyId, setCompanyId] = useState(companies[0]?.id || '');
   const [customCompanyName, setCustomCompanyName] = useState('');
   const [position, setPosition] = useState('');
   const [area, setArea] = useState('');
@@ -50,7 +51,8 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, com
       setName('');
       setEmail('');
       setRole('leader');
-      setCompanyId(companies[0]?.id || 'comp_nexus');
+      setCompanyId(companies[0]?.id || '');
+      setCustomCompanyName('');
       setPosition('');
       setArea('');
       setWhatsapp('');
@@ -93,7 +95,28 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, com
       return;
     }
 
-    const selectedComp = companies.find((c) => c.id === companyId) || companies[0];
+    let targetCompanyId = '';
+    let targetCompanyName = '';
+    if (companyId === 'other') {
+      const cleanCustomCompany = customCompanyName.trim();
+      if (!cleanCustomCompany) {
+        setValidationError('Por favor escribe el nombre de la empresa personalizada.');
+        return;
+      }
+      targetCompanyId = `comp_${Date.now()}`;
+      targetCompanyName = cleanCustomCompany;
+    } else {
+      const resolution = resolveCompanyContext({
+        companyId,
+        companies,
+      });
+      if (resolution.status !== 'resolved' || !resolution.company) {
+        setValidationError('No se pudo resolver la empresa seleccionada. Elige una empresa válida o especifica una personalizada.');
+        return;
+      }
+      targetCompanyId = resolution.company.id;
+      targetCompanyName = resolution.company.name;
+    }
 
     setIsSubmitting(true);
     try {
@@ -101,8 +124,8 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, com
         name: cleanName,
         email: cleanEmail,
         role,
-        companyId: selectedComp?.id || 'comp_nexus',
-        companyName: selectedComp?.name || 'Industrias Nexus Automotriz',
+        companyId: targetCompanyId,
+        companyName: targetCompanyName,
         position: position.trim() || (role === 'leader' ? 'Líder de Equipo' : role === 'hr' ? 'Gestión Humana' : 'Administrador'),
         area: area.trim() || (role === 'leader' ? 'Operaciones' : ''),
         whatsapp: whatsapp.trim() || '+52 55 0000 0000',
@@ -230,7 +253,7 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, com
                 </label>
                 <button
                   type="button"
-                  onClick={() => setCompanyId(companyId === 'other' ? (companies[0]?.id || 'comp_nexus') : 'other')}
+                  onClick={() => setCompanyId(companyId === 'other' ? (companies[0]?.id || '') : 'other')}
                   className="text-[11px] text-[#BF3A1B] hover:underline font-bold cursor-pointer"
                 >
                   {companyId === 'other' ? '← Seleccionar de la lista' : '+ Otra Empresa'}
@@ -430,7 +453,7 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({ user, onClose, com
       setName(user.name || '');
       setEmail(user.email || '');
       setRole(user.role || 'leader');
-      setCompanyId(user.companyId || companies[0]?.id || 'comp_nexus');
+      setCompanyId(user.companyId || '');
       setPosition(user.position || '');
       setArea(user.area || '');
       setWhatsapp(user.whatsapp || '');
@@ -477,7 +500,15 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({ user, onClose, com
       return;
     }
 
-    const selectedComp = companies.find((c) => c.id === companyId) || companies[0];
+    const editableCompany = resolveEditableUserCompany({
+      selectedCompanyId: companyId,
+      originalUser: user,
+      companies,
+    });
+    if (!editableCompany.valid) {
+      setValidationError(editableCompany.errorMessage);
+      return;
+    }
 
     setIsSubmitting(true);
     try {
@@ -485,8 +516,8 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({ user, onClose, com
         name: cleanName,
         email: cleanEmail,
         role,
-        companyId: selectedComp?.id || user.companyId,
-        companyName: selectedComp?.name || user.companyName,
+        companyId: editableCompany.companyId,
+        companyName: editableCompany.companyName,
         position: position.trim() || user.position,
         area: area.trim(),
         whatsapp: whatsapp.trim(),
@@ -612,17 +643,45 @@ export const EditUserModal: React.FC<EditUserModalProps> = ({ user, onClose, com
                 <Building2 className="w-3.5 h-3.5 text-[#BF3A1B]" />
                 Empresa *
               </label>
-              <select
-                value={companyId}
-                onChange={(e) => setCompanyId(e.target.value)}
-                className="w-full p-2.5 min-h-[44px] bg-[#FFF7EF]/50 border border-[#493447]/15 rounded-xl text-xs text-[#2D1B4E] focus:outline-hidden focus:border-[#BF3A1B]"
-              >
-                {companies.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
+              {(() => {
+                const origResolution = resolveCompanyContext({
+                  companyId: user.companyId,
+                  companyName: user.companyName,
+                  companies,
+                });
+                const isUnresolvedOriginal =
+                  Boolean(user.companyId) && origResolution.status === 'unresolved';
+                return (
+                  <>
+                    <select
+                      value={companyId}
+                      onChange={(e) => setCompanyId(e.target.value)}
+                      className="w-full p-2.5 min-h-[44px] bg-[#FFF7EF]/50 border border-[#493447]/15 rounded-xl text-xs text-[#2D1B4E] focus:outline-hidden focus:border-[#BF3A1B]"
+                    >
+                      {!user.companyId && (
+                        <option value="">Selecciona una empresa...</option>
+                      )}
+                      {isUnresolvedOriginal && (
+                        <option value={user.companyId}>
+                          {user.companyName
+                            ? `${user.companyName} (${user.companyId} · preservada)`
+                            : `Empresa preservada (${user.companyId} · no resuelta)`}
+                        </option>
+                      )}
+                      {companies.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </select>
+                    {isUnresolvedOriginal && companyId === user.companyId && (
+                      <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                        Esta cuenta tiene una empresa fuera del catálogo local ({user.companyId}). Se conservarán su companyId y companyName originales al guardar.
+                      </p>
+                    )}
+                  </>
+                );
+              })()}
             </div>
 
             <div className="space-y-1">

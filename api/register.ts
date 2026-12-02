@@ -23,6 +23,67 @@ export interface UserProfile {
   status?: 'active' | 'inactive';
 }
 
+const KNOWN_COMPANY_NAMES: Record<string, string> = {
+  comp_nexus: 'Industrias Nexus Automotriz',
+  comp_nova: 'Retail Nova Grupo Comercial',
+};
+
+export function resolveRegisterCompany(params: {
+  companyId?: unknown;
+  companyName?: unknown;
+  existingUsers?: UserProfile[];
+}): { valid: true; companyId: string; companyName: string } | { valid: false; error: string } {
+  const cleanId = typeof params.companyId === 'string' ? params.companyId.trim() : '';
+  const cleanName = typeof params.companyName === 'string' ? params.companyName.trim() : '';
+
+  if (!cleanId || cleanId === 'other' || cleanId === 'comp_custom') {
+    return {
+      valid: false,
+      error: 'El identificador de empresa (companyId) es obligatorio y debe ser válido.',
+    };
+  }
+
+  if (KNOWN_COMPANY_NAMES[cleanId]) {
+    return {
+      valid: true,
+      companyId: cleanId,
+      companyName:
+        cleanName && cleanName !== 'Empresa Sin especificar'
+          ? cleanName
+          : KNOWN_COMPANY_NAMES[cleanId],
+    };
+  }
+
+  const existingMatch = (params.existingUsers || []).find((u) => u.companyId === cleanId);
+  if (existingMatch) {
+    const existingName =
+      typeof existingMatch.companyName === 'string' ? existingMatch.companyName.trim() : '';
+    const safeExistingName =
+      existingName && existingName !== 'Lidacta Platform' && existingName !== 'Empresa Sin especificar'
+        ? existingName
+        : 'Empresa sin nombre registrado';
+    return {
+      valid: true,
+      companyId: cleanId,
+      companyName:
+        cleanName && cleanName !== 'Empresa Sin especificar' ? cleanName : safeExistingName,
+    };
+  }
+
+  if (cleanName && cleanName !== 'Empresa Sin especificar' && cleanName !== 'Empresa no resuelta') {
+    return {
+      valid: true,
+      companyId: cleanId,
+      companyName: cleanName,
+    };
+  }
+
+  return {
+    valid: false,
+    error: `No se pudo resolver la empresa "${cleanId}" sin un nombre de empresa válido.`,
+  };
+}
+
 const DEFAULT_USERS: UserProfile[] = [
   {
     id: 'user_admin_tania',
@@ -353,13 +414,26 @@ export default async function handler(req: any, res: any) {
       });
     }
 
+    const companyResolution = resolveRegisterCompany({
+      companyId: body.companyId,
+      companyName: body.companyName,
+      existingUsers: users,
+    });
+    if (!companyResolution.valid) {
+      return res.status(400).json({
+        success: false,
+        error: companyResolution.error,
+        message: companyResolution.error,
+      });
+    }
+
     const newUser: UserProfile = {
       id: body.id || `user_${Date.now()}`,
       name: cleanName,
       email: cleanEmail,
       role: body.role || 'leader',
-      companyId: body.companyId || 'comp_nexus',
-      companyName: body.companyName || 'Industrias Nexus Automotriz',
+      companyId: companyResolution.companyId,
+      companyName: companyResolution.companyName,
       position: body.position || 'Líder Operativo',
       area: body.area || '',
       birthDate: body.birthDate || '',

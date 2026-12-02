@@ -30,6 +30,21 @@ import { emailService } from '../services/emailService';
 import { safeString, extractErrorMessage } from '../utils/safeError';
 import { isHumanResourcesRole } from '../utils/roleUtils';
 import {
+  resolveCompanyContext,
+  buildSafeMentorCompanyContext,
+  resolveEditableUserCompany,
+  resolveStrictCompanyInput,
+  resolveProfileCompletionCompany,
+} from '../utils/companyContext';
+
+export {
+  resolveCompanyContext,
+  buildSafeMentorCompanyContext,
+  resolveEditableUserCompany,
+  resolveStrictCompanyInput,
+  resolveProfileCompletionCompany,
+};
+import {
   formatStageTwoSkillsWithEvidence,
   resolveConsolidatedStageTwoSkills,
   normalizeExistingSessionSkills,
@@ -50,6 +65,30 @@ import {
   INSUFFICIENT_EVIDENCE_MESSAGE,
   INSUFFICIENT_STRENGTHS_MESSAGE,
 } from '../utils/skillsConsolidator';
+
+export function buildProfileInvitePayload(
+  user: {
+    id?: string;
+    email: string;
+    name: string;
+    companyId?: string;
+    companyName?: string;
+    role?: string;
+  },
+  directUrl: string
+) {
+  return {
+    action: 'invite' as const,
+    userId: user.id,
+    email: user.email,
+    to: user.email,
+    name: user.name,
+    companyId: user.companyId,
+    companyName: user.companyName,
+    role: user.role,
+    inviteUrl: directUrl,
+  };
+}
 
 function findMatchingEntryInMap(
   entriesMap: Map<string, LeadershipSkillEntry>,
@@ -1307,7 +1346,11 @@ export async function executeTransactionalStageTransition({
       return true;
     });
 
-    const company = companies.find((c) => c.id === latestSession.companyId) || companies[0];
+    const company = buildSafeMentorCompanyContext({
+      companyId: latestSession.companyId,
+      companyName: latestSession.companyName,
+      companies,
+    });
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -1658,7 +1701,7 @@ interface LidactaContextType {
   impersonatedUser: UserProfile | null;
   isImpersonating: boolean;
   impersonateUser: (userOrId: string | UserProfile) => void;
-  impersonateRole: (role: 'leader' | 'hr') => void;
+  impersonateRole: (role: 'leader' | 'hr') => { success: boolean; message?: string };
   stopImpersonation: () => void;
   createTestSessionAtStage: (
     stage: StageNumber,
@@ -1688,6 +1731,7 @@ interface LidactaContextType {
     id?: string;
     email: string;
     name: string;
+    companyId?: string;
     companyName?: string;
     role?: string;
   }) => Promise<{ success: boolean; message: string }>;
@@ -1825,6 +1869,77 @@ export const isTherapeuticText = (text: string): boolean => {
   ];
   return therapeuticTerms.some((t) => lower.includes(t));
 };
+
+export const INSPECTOR_SEED_LEADER_ID = 'user_leader_roberto';
+export const INSPECTOR_SEED_HR_ID = 'user_hr_sofia';
+
+export function resolveInspectorRoleTarget(params: {
+  role: 'leader' | 'hr';
+  allUsers: UserProfile[];
+}): {
+  user: UserProfile | null;
+  errorMessage?: string;
+} {
+  const { role, allUsers } = params;
+  const targetId = role === 'hr' ? INSPECTOR_SEED_HR_ID : INSPECTOR_SEED_LEADER_ID;
+  const roleLabel = role === 'hr' ? 'RH' : 'líder';
+
+  const candidate = (allUsers || []).find((u) => u.id === targetId);
+  if (!candidate) {
+    return {
+      user: null,
+      errorMessage: `El perfil semilla de ${roleLabel} no está disponible y no se pudo cargar la vista de simulación.`,
+    };
+  }
+
+  const expectedRoleMatch =
+    role === 'hr' ? isHumanResourcesRole(candidate.role) : candidate.role === 'leader';
+  if (!expectedRoleMatch) {
+    return {
+      user: null,
+      errorMessage: `El perfil semilla de ${roleLabel} no tiene el rol esperado y no se pudo cargar la vista de simulación.`,
+    };
+  }
+
+  if ((candidate.status || 'active') === 'inactive') {
+    return {
+      user: null,
+      errorMessage: `El perfil semilla de ${roleLabel} no está disponible (cuenta inactiva) y no se pudo cargar la vista de simulación.`,
+    };
+  }
+
+  return { user: candidate };
+}
+
+export function executeSafeInspectorRoleImpersonation(params: {
+  role: 'leader' | 'hr';
+  sessionUser: UserProfile | null;
+  allUsers: UserProfile[];
+  impersonateUser: (user: UserProfile) => void;
+  showToast: (message: string, type?: 'success' | 'info' | 'warning' | 'error') => void;
+}): { success: boolean; message?: string } {
+  const { role, sessionUser, allUsers, impersonateUser, showToast } = params;
+  const isAdmin =
+    sessionUser?.role === 'admin' ||
+    sessionUser?.email?.toLowerCase() === 'hola@lidacta.com';
+  if (!isAdmin) {
+    const msg = 'Acceso denegado: El modo inspector requiere permisos de administración.';
+    showToast(msg, 'error');
+    return { success: false, message: msg };
+  }
+
+  const resolution = resolveInspectorRoleTarget({ role, allUsers });
+  if (!resolution.user) {
+    const errorMsg =
+      resolution.errorMessage ||
+      `El perfil semilla de ${role === 'hr' ? 'RH' : 'líder'} no está disponible y no se pudo cargar la vista de simulación.`;
+    showToast(errorMsg, 'error');
+    return { success: false, message: errorMsg };
+  }
+
+  impersonateUser(resolution.user);
+  return { success: true };
+}
 
 export const ensureAdminPasswordInUsers = (userList: UserProfile[]): UserProfile[] => {
   return userList.map((u) => {
@@ -2623,28 +2738,14 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
     showToast(`Modo Inspector: Visualizando interfaz como ${target.name} (${roleName})`, 'info');
   };
 
-  const impersonateRole = (role: 'leader' | 'hr') => {
-    const isAdmin =
-      sessionUser?.role === 'admin' ||
-      sessionUser?.email?.toLowerCase() === 'hola@lidacta.com';
-    if (!isAdmin) return;
-
-    if (role === 'hr') {
-      const hrUser =
-        allUsers.find((u) => isHumanResourcesRole(u.role)) ||
-        INITIAL_USERS.find((u) => isHumanResourcesRole(u.role));
-      if (hrUser) {
-        impersonateUser(hrUser);
-      }
-    } else {
-      const leaderUser =
-        allUsers.find((u) => u.role === 'leader' && u.id === 'user_leader_roberto') ||
-        allUsers.find((u) => u.role === 'leader') ||
-        INITIAL_USERS.find((u) => u.role === 'leader');
-      if (leaderUser) {
-        impersonateUser(leaderUser);
-      }
-    }
+  const impersonateRole = (role: 'leader' | 'hr'): { success: boolean; message?: string } => {
+    return executeSafeInspectorRoleImpersonation({
+      role,
+      sessionUser,
+      allUsers,
+      impersonateUser,
+      showToast,
+    });
   };
 
   const stopImpersonation = () => {
@@ -2668,7 +2769,11 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     const newSession = buildTestSessionForStage(stage, stage6Scenario, QA_TEST_LEADER_PROFILE);
-    const company = companies.find((c) => c.id === QA_TEST_LEADER_PROFILE.companyId) || companies[0];
+    const company = buildSafeMentorCompanyContext({
+      companyId: QA_TEST_LEADER_PROFILE.companyId,
+      companyName: QA_TEST_LEADER_PROFILE.companyName,
+      companies,
+    });
 
     setImpersonatedUser(QA_TEST_LEADER_PROFILE);
     try {
@@ -2986,16 +3091,30 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
   };
 
   const createNewUser = (profile: Partial<UserProfile>): UserProfile => {
+    const strictCompany = resolveStrictCompanyInput({
+      companyId: profile.companyId,
+      companyName: profile.companyName,
+      companies,
+    });
+    if (!strictCompany.valid) {
+      showToast(strictCompany.errorMessage, 'error');
+      throw new Error(strictCompany.errorMessage);
+    }
+
     const id = `user_${Date.now()}`;
-    const company = companies.find((c) => c.id === profile.companyId) || companies[0];
+    const resolvedCompanyId = strictCompany.companyId;
+    const resolvedCompanyName = strictCompany.companyName;
+    const emailDomainBase = resolvedCompanyName
+      .toLowerCase()
+      .replace(/\s+/g, '') || 'lidacta';
 
     const newUser: UserProfile = {
       id,
       name: profile.name || 'Nuevo Usuario',
-      email: profile.email || `${profile.name?.toLowerCase().replace(/\s+/g, '.')}@${company.name.toLowerCase().replace(/\s+/g, '')}.com`,
+      email: profile.email || `${profile.name?.toLowerCase().replace(/\s+/g, '.')}@${emailDomainBase}.com`,
       role: profile.role || 'leader',
-      companyId: company.id,
-      companyName: company.name,
+      companyId: resolvedCompanyId,
+      companyName: resolvedCompanyName,
       position: profile.position || 'Líder',
       area: profile.area || 'Operaciones',
       birthDate: profile.birthDate || '1990-01-01',
@@ -3086,7 +3205,11 @@ El Equipo de Lidacta`;
       isTestSession?: boolean;
     }
   ): Promise<MentorshipSession> => {
-    const company = companies.find((c) => c.id === currentUser.companyId) || companies[0];
+    const company = buildSafeMentorCompanyContext({
+      companyId: currentUser.companyId,
+      companyName: currentUser.companyName,
+      companies,
+    });
     const isQaSession = Boolean(options?.isTestSession || currentUser.id === QA_TEST_LEADER_ID);
     const newSessionId = `${isQaSession ? 'ment_qa_' : 'ment_'}${Date.now()}`;
     const initialStage = options?.stage || 1;
@@ -3399,7 +3522,11 @@ El Equipo de Lidacta`;
     }
 
     const currentStage = targetSession.currentStage;
-    const company = companies.find((c) => c.id === targetSession.companyId) || companies[0];
+    const company = buildSafeMentorCompanyContext({
+      companyId: targetSession.companyId,
+      companyName: targetSession.companyName,
+      companies,
+    });
 
     setCaseSending(currentCaseId, true);
     setIsSendingMessage(true);
@@ -4385,7 +4512,11 @@ El Equipo de Lidacta`;
       )
     );
 
-    const company = companies.find((c) => c.id === targetSession.companyId) || companies[0];
+    const company = buildSafeMentorCompanyContext({
+      companyId: targetSession.companyId,
+      companyName: targetSession.companyName,
+      companies,
+    });
     setCaseSending(currentCaseId, true);
     setIsSendingMessage(true);
 
@@ -4919,7 +5050,17 @@ El Equipo de Lidacta`;
     const { name, companyName, area, position, birthDate, fechaNacimiento, directReports, personasACargo, whatsapp } = data;
 
     const cleanName = String(name || currentUser.name || '').trim() || 'Usuario Lidacta';
-    const cleanCompany = String(companyName || currentUser.companyName || '').trim() || 'Empresa Sin especificar';
+    const profileCompany = resolveProfileCompletionCompany({
+      companyId: currentUser.companyId,
+      companyName: companyName || currentUser.companyName,
+      companies,
+    });
+    if (!profileCompany.valid) {
+      showToast(profileCompany.errorMessage, 'error');
+      return { success: false, message: profileCompany.errorMessage };
+    }
+    const cleanCompanyId = profileCompany.companyId;
+    const cleanCompany = profileCompany.companyName;
 
     // Normalize date: accepts YYYY-MM-DD or DD/MM/YYYY without throwing
     const rawBirthDate = birthDate || fechaNacimiento || currentUser.birthDate || '1990-01-01';
@@ -4995,10 +5136,12 @@ El Equipo de Lidacta`;
 
     // Update companies list if company name changed or new
     setCompanies((prev) => {
-      const exists = prev.some((c) => c.name.toLowerCase() === cleanCompany.toLowerCase());
-      if (!exists && cleanCompany !== 'Empresa Sin especificar') {
+      const exists = prev.some(
+        (c) => c.id === cleanCompanyId || c.name.toLowerCase() === cleanCompany.toLowerCase()
+      );
+      if (!exists) {
         const newComp: CompanyContext = {
-          id: currentUser.companyId || `comp_${Date.now()}`,
+          id: cleanCompanyId,
           name: cleanCompany,
           industry: 'Sector General',
           values: 'Compromiso y excelencia operativa',
@@ -5038,7 +5181,7 @@ El Equipo de Lidacta`;
           email: currentUser.email,
           name: currentUser.name || 'Usuario Lidacta',
           role: currentUser.role,
-          companyId: currentUser.companyId || 'comp_custom',
+          companyId: cleanCompanyId,
           companyName: cleanCompany,
           area: cleanArea,
           position: cleanPosition,
@@ -5258,9 +5401,9 @@ El Equipo de Lidacta`;
 
     const assignedRole: UserRole = role || 'leader';
 
-    // Handle Company: Support predefined or custom company
-    let targetCompId = companyId || 'comp_nexus';
-    let targetCompName = 'Industrias Nexus Automotriz';
+    // Handle Company: Support predefined or custom company without silent fallback to Nexus/companies[0]
+    let targetCompId = '';
+    let targetCompName = '';
 
     if (customCompanyName?.trim() || companyId === 'other') {
       const cleanCustom = (customCompanyName || '').trim() || 'Mi Empresa Personalizada';
@@ -5292,9 +5435,19 @@ El Equipo de Lidacta`;
         return prev;
       });
     } else {
-      const targetCompany = companies.find((c) => c.id === companyId) || companies[0];
-      targetCompId = targetCompany?.id || 'comp_nexus';
-      targetCompName = targetCompany?.name || 'Industrias Nexus Automotriz';
+      const companyResolution = resolveCompanyContext({
+        companyId,
+        companies,
+      });
+      if (companyResolution.status === 'resolved' && companyResolution.company) {
+        targetCompId = companyResolution.company.id;
+        targetCompName = companyResolution.company.name;
+      } else {
+        return {
+          success: false,
+          message: 'No se pudo identificar una empresa válida para completar el registro.',
+        };
+      }
     }
 
     const defaultPosition =
@@ -5479,9 +5632,17 @@ El Equipo de Lidacta`;
       return { success: false, message: 'Ingresa un correo electrónico válido.' };
     }
 
-    const targetComp = companies.find((c) => c.id === userData.companyId) || companies[0];
-    const targetCompanyId = targetComp?.id || 'comp_nexus';
-    const targetCompanyName = targetComp?.name || userData.companyName || 'Industrias Nexus Automotriz';
+    const strictCompany = resolveStrictCompanyInput({
+      companyId: userData.companyId,
+      companyName: userData.companyName,
+      companies,
+    });
+    if (!strictCompany.valid) {
+      showToast(strictCompany.errorMessage, 'error');
+      return { success: false, message: strictCompany.errorMessage };
+    }
+    const targetCompanyId = strictCompany.companyId;
+    const targetCompanyName = strictCompany.companyName;
 
     const res = await userService.createUser({
       name: cleanName,
@@ -5613,6 +5774,7 @@ El Equipo de Lidacta`;
     id?: string;
     email: string;
     name: string;
+    companyId?: string;
     companyName?: string;
     role?: string;
   }): Promise<{ success: boolean; message: string; emailId?: string }> => {
@@ -5621,16 +5783,7 @@ El Equipo de Lidacta`;
     let emailId: string | undefined;
 
     try {
-      const payload = {
-        action: 'invite',
-        userId: user.id,
-        email: user.email,
-        to: user.email,
-        name: user.name,
-        companyName: user.companyName,
-        role: user.role,
-        inviteUrl: directUrl,
-      };
+      const payload = buildProfileInvitePayload(user, directUrl);
 
       let res = await fetch('/api/user/complete-profile', {
         method: 'POST',
@@ -5661,7 +5814,7 @@ El Equipo de Lidacta`;
       id: `notif_invite_${Date.now()}`,
       recipientRole: (user.role as UserRole) || 'leader',
       recipientUserId: user.id,
-      companyId: user.companyName || 'comp_nexus',
+      companyId: user.companyId || '',
       title: `Invitación de perfil enviada a ${user.name}`,
       message: `Se envió correo a ${user.email} con enlace directo para completar su perfil de liderazgo.`,
       type: 'registration',

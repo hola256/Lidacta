@@ -93,6 +93,20 @@ function toSafeErrorString(err: unknown, fallback: string): string {
 
 export const maxDuration = 60; // 60 segundos de timeout
 
+function resolveSendEmailCompanyName(companyName?: unknown, bodyCompanyName?: unknown): string {
+  const primary = typeof companyName === 'string' ? companyName.trim() : '';
+  if (primary && primary !== 'Empresa Sin especificar' && primary !== 'Empresa no resuelta') {
+    return primary;
+  }
+  const secondary = typeof bodyCompanyName === 'string' ? bodyCompanyName.trim() : '';
+  if (secondary && secondary !== 'Empresa Sin especificar' && secondary !== 'Empresa no resuelta') {
+    return secondary;
+  }
+  return 'Empresa';
+}
+
+export { resolveSendEmailCompanyName };
+
 // Vercel Serverless Function for /api/send-email
 export default async function handler(req: any, res: any) {
   // CORS Configuration
@@ -165,7 +179,7 @@ export default async function handler(req: any, res: any) {
 
     const resend = new Resend(resendApiKey.trim());
     const recipientName = name || body.leaderName || 'Líder';
-    const compName = companyName || body.companyName || 'Industrias Nexus Automotriz';
+    const compName = resolveSendEmailCompanyName(companyName, body.companyName);
     const challengeTitle = body.challengeTitle || 'Desafío de Liderazgo en Acción';
     const plan = body.actionPlan || {};
     const actionWhat = plan.what || body.actionWhat || 'Conversación 1 a 1 de alineación operativa';

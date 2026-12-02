@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { useLidacta } from '../context/LidactaContext';
 import { UserRole } from '../types/lidacta';
 import { X, UserPlus, ShieldCheck } from 'lucide-react';
+import { resolveCompanyContext } from '../utils/companyContext';
 
 export const NewUserModal: React.FC = () => {
   const { showNewUserModal, setShowNewUserModal, createUser, companies } = useLidacta();
@@ -9,7 +10,7 @@ export const NewUserModal: React.FC = () => {
   const [role, setRole] = useState<UserRole>('leader');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
-  const [companyId, setCompanyId] = useState(companies[0]?.id || 'comp_nexus');
+  const [companyId, setCompanyId] = useState(companies[0]?.id || '');
   const [customCompanyName, setCustomCompanyName] = useState('');
   const [position, setPosition] = useState('');
   const [area, setArea] = useState('');
@@ -24,8 +25,19 @@ export const NewUserModal: React.FC = () => {
     if (!name.trim()) return;
 
     const isCustomCompany = companyId === 'other';
-    const effectiveCompany = isCustomCompany ? (customCompanyName.trim() || 'Mi Empresa') : (companies.find((c) => c.id === companyId)?.name || 'Empresa');
-    const effectiveCompId = isCustomCompany ? `comp_${Date.now()}` : companyId;
+    let effectiveCompany = '';
+    let effectiveCompId = '';
+    if (isCustomCompany) {
+      effectiveCompany = customCompanyName.trim() || 'Mi Empresa';
+      effectiveCompId = `comp_${Date.now()}`;
+    } else {
+      const resolution = resolveCompanyContext({ companyId, companies });
+      if (resolution.status !== 'resolved' || !resolution.company) {
+        return;
+      }
+      effectiveCompany = resolution.company.name;
+      effectiveCompId = resolution.company.id;
+    }
 
     await createUser({
       name: name.trim(),
@@ -107,7 +119,7 @@ export const NewUserModal: React.FC = () => {
                 <label className="font-bold text-[#2D1B4E]">Empresa *</label>
                 <button
                   type="button"
-                  onClick={() => setCompanyId(companyId === 'other' ? (companies[0]?.id || 'comp_nexus') : 'other')}
+                  onClick={() => setCompanyId(companyId === 'other' ? (companies[0]?.id || '') : 'other')}
                   className="text-[11px] text-[#BF3A1B] hover:underline font-bold cursor-pointer"
                 >
                   {companyId === 'other' ? '← Seleccionar de la lista' : '+ Otra Empresa'}
