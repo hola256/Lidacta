@@ -3,14 +3,14 @@ import {
   assertPasswordMeetsPolicy,
   hashPasswordArgon2id,
   verifyPasswordHash,
-} from './password';
+} from './password.js';
 import type {
   AccountClassification,
   DbActorContext,
   DbQueryExecutor,
   EntityStatus,
   UserRole,
-} from './types';
+} from './types.js';
 
 export const SESSION_COOKIE_NAME = 'lidacta_session';
 export const CSRF_COOKIE_NAME = 'lidacta_csrf';

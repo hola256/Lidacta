@@ -1,4 +1,4 @@
-import { revokeAllUserSessionsTx } from './auth';
+import { revokeAllUserSessionsTx } from './auth.js';
 import type {
   AccountClassification,
   DbActorContext,
@@ -7,7 +7,7 @@ import type {
   DbUser,
   EntityStatus,
   UserRole,
-} from './types';
+} from './types.js';
 
 export class RbacPolicyError extends Error {
   public readonly statusCode: 400 | 403 | 404 | 409;

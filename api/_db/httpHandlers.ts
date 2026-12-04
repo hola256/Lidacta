@@ -14,7 +14,7 @@ import {
   SESSION_COOKIE_NAME,
   verifyCsrfProtection,
   verifyRequestOrigin,
-} from './auth';
+} from './auth.js';
 import {
   assertCanReadPersonalData,
   assertConsentOwner,
@@ -25,19 +25,19 @@ import {
   revokePersonalConsentTx,
   syncAuthorizedHrSummaryTx,
   syncAuthorizedPersonalDataTx,
-} from './consent';
+} from './consent.js';
 import {
   acceptInvitationTx,
   createInvitationTx,
   InvitationPolicyError,
   revokeInvitationTx,
-} from './invitations';
-import { PasswordPolicyError } from './password';
+} from './invitations.js';
+import { PasswordPolicyError } from './password.js';
 import {
   getLockedCompanySeatUsageTx,
   QuotaPolicyError,
   updateCompanyQuotasWithAuditTx,
-} from './quotas';
+} from './quotas.js';
 import {
   deactivateUserAndRevokeSessionsTx,
   listHrSummariesForActorTx,
@@ -45,18 +45,18 @@ import {
   RbacPolicyError,
   requireRole,
   resolveScopedCompanyId,
-} from './rbac';
+} from './rbac.js';
 import {
   DatabaseUnavailableError,
   withSupabaseTransaction,
-} from './supabaseClient';
+} from './supabaseClient.js';
 import type {
   DbPersonalConsentRecord,
   DbQueryExecutor,
   PersonalConsentPurpose,
   PersonalConsentStatus,
   UserRole,
-} from './types';
+} from './types.js';
 
 export interface HttpHandlerRequest {
   method?: string;

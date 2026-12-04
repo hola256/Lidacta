@@ -7,7 +7,7 @@ import type {
   HrConsentStatus,
   PersonalConsentPurpose,
   PersonalConsentStatus,
-} from './types';
+} from './types.js';
 
 export const ALLOWED_HR_SUMMARY_SYNC_FIELDS = [
   'mentorshipTitle',

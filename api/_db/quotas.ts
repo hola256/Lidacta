@@ -9,7 +9,7 @@ import type {
   SeatOperationDecision,
   SeatRoleMetrics,
   UserRole,
-} from './types';
+} from './types.js';
 
 export class QuotaPolicyError extends Error {
   public readonly statusCode: 400 | 403 | 404 | 409;

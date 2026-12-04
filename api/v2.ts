@@ -6,8 +6,8 @@ import {
   handleV2Users,
   type HttpHandlerRequest,
   type HttpHandlerResponse,
-} from './_db/httpHandlers';
-import type { DbQueryExecutor } from './_db/types';
+} from './_db/httpHandlers.js';
+import type { DbQueryExecutor } from './_db/types.js';
 
 export const maxDuration = 30;
 

@@ -1,12 +1,12 @@
 import crypto from 'node:crypto';
-import { generateOpaqueToken, normalizeEmail, sha256Hex } from './auth';
-import { hashPasswordArgon2id } from './password';
+import { generateOpaqueToken, normalizeEmail, sha256Hex } from './auth.js';
+import { hashPasswordArgon2id } from './password.js';
 import {
   canAcceptPendingInvitation,
   canCreateInvitationOrActivateUser,
   getLockedCompanySeatUsageTx,
   QuotaPolicyError,
-} from './quotas';
+} from './quotas.js';
 import type {
   AccountClassification,
   DbActorContext,
@@ -15,7 +15,7 @@ import type {
   DbQueryExecutor,
   DbUser,
   UserRole,
-} from './types';
+} from './types.js';
 
 export const INVITATION_TTL_DAYS = 30;
 export const INVITATION_TTL_MS = INVITATION_TTL_DAYS * 24 * 60 * 60 * 1000;

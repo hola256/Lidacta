@@ -1,5 +1,5 @@
 import { Pool, type PoolClient, type PoolConfig } from 'pg';
-import type { DbQueryExecutor, DbQueryResult } from './types';
+import type { DbQueryExecutor, DbQueryResult } from './types.js';
 
 export class DatabaseUnavailableError extends Error {
   public readonly statusCode = 503 as const;
