@@ -2,6 +2,22 @@
   "version": 2,
   "rewrites": [
     {
+      "source": "/api/users/delete",
+      "destination": "/api/users"
+    },
+    {
+      "source": "/api/users/update",
+      "destination": "/api/users"
+    },
+    {
+      "source": "/api/users/:id",
+      "destination": "/api/users?id=:id"
+    },
+    {
+      "source": "/api/v2/:route",
+      "destination": "/api/v2?__v2Route=:route"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api/$1"
     },
@@ -11,3 +27,4 @@
     }
   ]
 }
+

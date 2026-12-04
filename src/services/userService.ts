@@ -359,7 +359,7 @@ class UserService {
             'Content-Type': 'application/json',
             Accept: 'application/json',
           },
-          body: JSON.stringify({ userId }),
+          body: JSON.stringify({ action: 'delete', userId }),
         });
       }
 
