@@ -158,9 +158,9 @@ class InMemoryDbSimulator {
   private releaseCurrentTx: (() => void) | null = null;
   private idSeq = 1;
 
-  private nextUuid(prefix: string): string {
+  private nextUuid(_prefix: string): string {
     this.idSeq += 1;
-    return `${prefix}_${this.idSeq}`;
+    return `00000000-0000-4000-8000-${String(this.idSeq).padStart(12, '0')}`;
   }
 
   public createExecutor(): DbQueryExecutor {
@@ -1709,3 +1709,370 @@ test('Etapa 2 (12 & 13): Consentimientos HTTP, versiones, proteccion privada de 
   );
   assert.equal(adminBirthdayStillBlocked.state.statusCode, 403);
 });
+
+test('Etapa 2 P0-1 a P0-5: validaciones estrictas de consentimientos, UUID en invitaciones y cupos sin escrituras indebidas', async () => {
+  const db = new InMemoryDbSimulator();
+  const t0 = new Date('2026-12-07T12:00:00.000Z');
+  await seedSyntheticWorld(db, t0);
+
+  const adminAuth = await loginAs(db, 'admin.synth@example.test', 'ClaveSegura2026!', t0);
+  const hrAuth = await loginAs(db, 'hr.synth@example.test', 'ClaveSegura2026!', t0);
+  const leaderAuth = await loginAs(db, 'leader.synth@example.test', 'ClaveSegura2026!', t0);
+
+  // Otorgar ambos consentimientos personales al lider para probar separacion estricta P0-1 y P0-2
+  for (const purpose of ['whatsapp_contact', 'birthday_greetings'] as const) {
+    const g = createMockRes();
+    await handleV2Consents(
+      {
+        method: 'POST',
+        url: '/api/v2/consents?scope=personal-grant',
+        headers: {
+          host: 'lidacta.test',
+          origin: 'https://lidacta.test',
+          cookie: leaderAuth.cookieHeader,
+          'x-csrf-token': leaderAuth.csrfToken,
+        },
+        body: { purpose, legalNoticeVersion: 'v1' },
+      },
+      g.res,
+      db.createExecutor(),
+      t0
+    );
+    assert.equal(g.state.statusCode, 200);
+  }
+
+  const initialWa = db.users.get('user_synth_leader')?.whatsapp;
+  const initialBd = db.users.get('user_synth_leader')?.birth_date;
+
+  // P0-1: whatsapp_contact rechaza birthDate (403) y payload vacio (400) sin mutar birth_date
+  const waWithBirthDate = createMockRes();
+  await handleV2Consents(
+    {
+      method: 'PUT',
+      url: '/api/v2/consents?scope=personal-data',
+      headers: {
+        host: 'lidacta.test',
+        origin: 'https://lidacta.test',
+        cookie: leaderAuth.cookieHeader,
+        'x-csrf-token': leaderAuth.csrfToken,
+      },
+      body: {
+        purpose: 'whatsapp_contact',
+        consentVersion: 1,
+        payload: { birthDate: '1995-01-01' },
+      },
+    },
+    waWithBirthDate.res,
+    db.createExecutor(),
+    t0
+  );
+  assert.equal(waWithBirthDate.state.statusCode, 403);
+  assert.equal((waWithBirthDate.state.body as { error: string }).error, 'FORBIDDEN_PERSONAL_FIELD');
+  assert.equal(db.users.get('user_synth_leader')?.birth_date, initialBd);
+
+  const emptyPersonalPayload = createMockRes();
+  await handleV2Consents(
+    {
+      method: 'PUT',
+      url: '/api/v2/consents?scope=personal-data',
+      headers: {
+        host: 'lidacta.test',
+        origin: 'https://lidacta.test',
+        cookie: leaderAuth.cookieHeader,
+        'x-csrf-token': leaderAuth.csrfToken,
+      },
+      body: {
+        purpose: 'whatsapp_contact',
+        consentVersion: 1,
+        payload: {},
+      },
+    },
+    emptyPersonalPayload.res,
+    db.createExecutor(),
+    t0
+  );
+  assert.equal(emptyPersonalPayload.state.statusCode, 400);
+  assert.equal((emptyPersonalPayload.state.body as { error: string }).error, 'INVALID_PERSONAL_PAYLOAD');
+
+  // P0-1: whatsapp_contact valido actualiza solo whatsapp
+  const validWaUpdate = createMockRes();
+  await handleV2Consents(
+    {
+      method: 'PUT',
+      url: '/api/v2/consents?scope=personal-data',
+      headers: {
+        host: 'lidacta.test',
+        origin: 'https://lidacta.test',
+        cookie: leaderAuth.cookieHeader,
+        'x-csrf-token': leaderAuth.csrfToken,
+      },
+      body: {
+        purpose: 'whatsapp_contact',
+        consentVersion: 1,
+        payload: { whatsapp: '+525599990000' },
+      },
+    },
+    validWaUpdate.res,
+    db.createExecutor(),
+    t0
+  );
+  assert.equal(validWaUpdate.state.statusCode, 200);
+  assert.equal(db.users.get('user_synth_leader')?.whatsapp, '+525599990000');
+  assert.equal(db.users.get('user_synth_leader')?.birth_date, initialBd);
+
+  // P0-1: birthday_greetings rechaza whatsapp (403)
+  const bdWithWhatsapp = createMockRes();
+  await handleV2Consents(
+    {
+      method: 'PUT',
+      url: '/api/v2/consents?scope=personal-data',
+      headers: {
+        host: 'lidacta.test',
+        origin: 'https://lidacta.test',
+        cookie: leaderAuth.cookieHeader,
+        'x-csrf-token': leaderAuth.csrfToken,
+      },
+      body: {
+        purpose: 'birthday_greetings',
+        consentVersion: 1,
+        payload: { whatsapp: initialWa },
+      },
+    },
+    bdWithWhatsapp.res,
+    db.createExecutor(),
+    t0
+  );
+  assert.equal(bdWithWhatsapp.state.statusCode, 403);
+  assert.equal((bdWithWhatsapp.state.body as { error: string }).error, 'FORBIDDEN_PERSONAL_FIELD');
+  assert.equal(db.users.get('user_synth_leader')?.whatsapp, '+525599990000');
+
+  // P0-2: fechas invalidas o futuras en birthday_greetings -> 400 INVALID_BIRTH_DATE sin mutar BD
+  for (const invalidBirthDate of ['12/05/1990', '1990-02-30', '2026-12-08', '']) {
+    const badBdRes = createMockRes();
+    await handleV2Consents(
+      {
+        method: 'PUT',
+        url: '/api/v2/consents?scope=personal-data',
+        headers: {
+          host: 'lidacta.test',
+          origin: 'https://lidacta.test',
+          cookie: leaderAuth.cookieHeader,
+          'x-csrf-token': leaderAuth.csrfToken,
+        },
+        body: {
+          purpose: 'birthday_greetings',
+          consentVersion: 1,
+          payload: { birthDate: invalidBirthDate },
+        },
+      },
+      badBdRes.res,
+      db.createExecutor(),
+      t0
+    );
+    assert.equal(badBdRes.state.statusCode, 400);
+    assert.equal((badBdRes.state.body as { error: string }).error, 'INVALID_BIRTH_DATE');
+    assert.equal(db.users.get('user_synth_leader')?.birth_date, initialBd);
+  }
+
+  // P0-2: birthday_greetings valido y null para limpiar fecha
+  const validBdRes = createMockRes();
+  await handleV2Consents(
+    {
+      method: 'PUT',
+      url: '/api/v2/consents?scope=personal-data',
+      headers: {
+        host: 'lidacta.test',
+        origin: 'https://lidacta.test',
+        cookie: leaderAuth.cookieHeader,
+        'x-csrf-token': leaderAuth.csrfToken,
+      },
+      body: {
+        purpose: 'birthday_greetings',
+        consentVersion: 1,
+        payload: { birthDate: '1991-03-15' },
+      },
+    },
+    validBdRes.res,
+    db.createExecutor(),
+    t0
+  );
+  assert.equal(validBdRes.state.statusCode, 200);
+  assert.equal(db.users.get('user_synth_leader')?.birth_date, '1991-03-15');
+
+  const clearBdRes = createMockRes();
+  await handleV2Consents(
+    {
+      method: 'PUT',
+      url: '/api/v2/consents?scope=personal-data',
+      headers: {
+        host: 'lidacta.test',
+        origin: 'https://lidacta.test',
+        cookie: leaderAuth.cookieHeader,
+        'x-csrf-token': leaderAuth.csrfToken,
+      },
+      body: {
+        purpose: 'birthday_greetings',
+        consentVersion: 1,
+        payload: { birthDate: null },
+      },
+    },
+    clearBdRes.res,
+    db.createExecutor(),
+    t0
+  );
+  assert.equal(clearBdRes.state.statusCode, 200);
+  assert.equal(db.users.get('user_synth_leader')?.birth_date, null);
+
+  // P0-3: hr y admin no pueden crear/revocar/sincronizar consentimientos HR ni siquiera para mentorshipId nuevo
+  const prevSummaryCount = db.hrSummaries.size;
+  const prevConsentEventsCount = db.consentEvents.length;
+
+  for (const authSession of [hrAuth, adminAuth]) {
+    const g = createMockRes();
+    await handleV2Consents(
+      {
+        method: 'POST',
+        url: '/api/v2/consents?scope=hr-grant',
+        headers: {
+          host: 'lidacta.test',
+          origin: 'https://lidacta.test',
+          cookie: authSession.cookieHeader,
+          'x-csrf-token': authSession.csrfToken,
+        },
+        body: { mentorshipId: 'ment_forjada_nuevo' },
+      },
+      g.res,
+      db.createExecutor(),
+      t0
+    );
+    assert.equal(g.state.statusCode, 403);
+    assert.equal((g.state.body as { error: string }).error, 'FORBIDDEN_CONSENT_OWNER_ONLY');
+
+    const r = createMockRes();
+    await handleV2Consents(
+      {
+        method: 'POST',
+        url: '/api/v2/consents?scope=hr-revoke',
+        headers: {
+          host: 'lidacta.test',
+          origin: 'https://lidacta.test',
+          cookie: authSession.cookieHeader,
+          'x-csrf-token': authSession.csrfToken,
+        },
+        body: { mentorshipId: 'ment_forjada_nuevo' },
+      },
+      r.res,
+      db.createExecutor(),
+      t0
+    );
+    assert.equal(r.state.statusCode, 403);
+    assert.equal((r.state.body as { error: string }).error, 'FORBIDDEN_CONSENT_OWNER_ONLY');
+  }
+  assert.equal(db.hrSummaries.size, prevSummaryCount);
+  assert.equal(db.consentEvents.length, prevConsentEventsCount);
+
+  // P0-4: DELETE /api/v2/invitations valida UUID (400), UUID valido inexistente (404) y existente (200)
+  for (const badInvId of ['', '   ', 'inv_no_uuid', '12345']) {
+    const badDel = createMockRes();
+    await handleV2Invitations(
+      {
+        method: 'DELETE',
+        url: `/api/v2/invitations?id=${encodeURIComponent(badInvId)}`,
+        headers: {
+          host: 'lidacta.test',
+          origin: 'https://lidacta.test',
+          cookie: adminAuth.cookieHeader,
+          'x-csrf-token': adminAuth.csrfToken,
+        },
+      },
+      badDel.res,
+      db.createExecutor(),
+      t0
+    );
+    assert.equal(badDel.state.statusCode, 400);
+    assert.equal((badDel.state.body as { error: string }).error, 'INVALID_INVITATION_ID');
+  }
+
+  const notFoundUuid = createMockRes();
+  await handleV2Invitations(
+    {
+      method: 'DELETE',
+      url: '/api/v2/invitations?id=00000000-0000-4000-8000-999999999999',
+      headers: {
+        host: 'lidacta.test',
+        origin: 'https://lidacta.test',
+        cookie: adminAuth.cookieHeader,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+    },
+    notFoundUuid.res,
+    db.createExecutor(),
+    t0
+  );
+  assert.equal(notFoundUuid.state.statusCode, 404);
+  assert.equal((notFoundUuid.state.body as { error: string }).error, 'INVITATION_NOT_FOUND');
+
+  // P0-5: PATCH /api/v2/companies rechaza null, "", booleanos, strings, objetos, arreglos, negativos y decimales sin modificar empresa ni auditar
+  const beforeCompany = { ...db.companies.get('comp_synth_pilot')! };
+  const beforeAuditLen = db.quotaAuditLogs.length;
+
+  const badQuotaBodies: Array<Record<string, unknown>> = [
+    { companyId: 'comp_synth_pilot', leaderSeatLimit: null, hrSeatLimit: 2 },
+    { companyId: 'comp_synth_pilot', leaderSeatLimit: '', hrSeatLimit: 2 },
+    { companyId: 'comp_synth_pilot', leaderSeatLimit: false, hrSeatLimit: 2 },
+    { companyId: 'comp_synth_pilot', leaderSeatLimit: '4', hrSeatLimit: 2 },
+    { companyId: 'comp_synth_pilot', leaderSeatLimit: {}, hrSeatLimit: [] },
+    { companyId: 'comp_synth_pilot', leaderSeatLimit: -1, hrSeatLimit: 2 },
+    { companyId: 'comp_synth_pilot', leaderSeatLimit: 2.5, hrSeatLimit: 2 },
+    { companyId: 'comp_synth_pilot' },
+  ];
+
+  for (const quotaBody of badQuotaBodies) {
+    const badQuotaRes = createMockRes();
+    await handleV2Companies(
+      {
+        method: 'PATCH',
+        url: '/api/v2/companies',
+        headers: {
+          host: 'lidacta.test',
+          origin: 'https://lidacta.test',
+          cookie: adminAuth.cookieHeader,
+          'x-csrf-token': adminAuth.csrfToken,
+        },
+        body: quotaBody,
+      },
+      badQuotaRes.res,
+      db.createExecutor(),
+      t0
+    );
+    assert.equal(badQuotaRes.state.statusCode, 400);
+    assert.equal((badQuotaRes.state.body as { error: string }).error, 'INVALID_QUOTA_LIMITS');
+  }
+
+  assert.equal(db.companies.get('comp_synth_pilot')?.leader_seat_limit, beforeCompany.leader_seat_limit);
+  assert.equal(db.companies.get('comp_synth_pilot')?.hr_seat_limit, beforeCompany.hr_seat_limit);
+  assert.equal(db.quotaAuditLogs.length, beforeAuditLen);
+
+  // Caso valido de cupo (0 permitido como entero no negativo) -> 200 y audita
+  const okZeroQuotaRes = createMockRes();
+  await handleV2Companies(
+    {
+      method: 'PATCH',
+      url: '/api/v2/companies',
+      headers: {
+        host: 'lidacta.test',
+        origin: 'https://lidacta.test',
+        cookie: adminAuth.cookieHeader,
+        'x-csrf-token': adminAuth.csrfToken,
+      },
+      body: { companyId: 'comp_synth_pilot', leaderSeatLimit: 0, hrSeatLimit: 2, reason: 'Ajuste valido' },
+    },
+    okZeroQuotaRes.res,
+    db.createExecutor(),
+    t0
+  );
+  assert.equal(okZeroQuotaRes.state.statusCode, 200);
+  assert.equal(db.companies.get('comp_synth_pilot')?.leader_seat_limit, 0);
+  assert.equal(db.quotaAuditLogs.length, beforeAuditLen + 1);
+});
+

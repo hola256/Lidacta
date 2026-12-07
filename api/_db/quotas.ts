@@ -266,12 +266,14 @@ export function canAcceptPendingInvitation(
 }
 
 export function assertQuotaValuesValid(
-  leaderSeatLimit: number,
-  hrSeatLimit: number
+  leaderSeatLimit: unknown,
+  hrSeatLimit: unknown
 ): void {
   if (
+    typeof leaderSeatLimit !== 'number' ||
     !Number.isInteger(leaderSeatLimit) ||
     leaderSeatLimit < 0 ||
+    typeof hrSeatLimit !== 'number' ||
     !Number.isInteger(hrSeatLimit) ||
     hrSeatLimit < 0
   ) {

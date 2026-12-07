@@ -132,6 +132,16 @@ export function assertConsentOwner(
   }
 }
 
+export function assertLeaderConsentRole(actor: DbActorContext): void {
+  if (actor.role !== 'leader') {
+    throw new ConsentPolicyError(
+      403,
+      'FORBIDDEN_CONSENT_OWNER_ONLY',
+      'Solo un perfil de lider autenticado puede gestionar o sincronizar el consentimiento hacia RH.'
+    );
+  }
+}
+
 /**
  * RH nunca tiene acceso a datos personales opcionales (birth_date / whatsapp)
  * ni a su configuracion de consentimiento.
@@ -239,11 +249,70 @@ export function sanitizeHrSummarySyncPayload(
   return sanitized;
 }
 
+const STRICT_ISO_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+export function assertValidBirthDate(
+  rawValue: unknown,
+  now: Date = new Date()
+): string | null {
+  if (rawValue === null) {
+    return null;
+  }
+  if (typeof rawValue !== 'string' || !STRICT_ISO_DATE_REGEX.test(rawValue)) {
+    throw new ConsentPolicyError(
+      400,
+      'INVALID_BIRTH_DATE',
+      'La fecha de nacimiento debe tener formato estricto YYYY-MM-DD.'
+    );
+  }
+
+  const match = STRICT_ISO_DATE_REGEX.exec(rawValue)!;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+
+  if (year < 1 || month < 1 || month > 12 || day < 1 || day > 31) {
+    throw new ConsentPolicyError(
+      400,
+      'INVALID_BIRTH_DATE',
+      'La fecha de nacimiento no corresponde a una fecha valida del calendario.'
+    );
+  }
+
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  parsed.setUTCFullYear(year);
+  if (
+    parsed.getUTCFullYear() !== year ||
+    parsed.getUTCMonth() !== month - 1 ||
+    parsed.getUTCDate() !== day
+  ) {
+    throw new ConsentPolicyError(
+      400,
+      'INVALID_BIRTH_DATE',
+      'La fecha de nacimiento no existe en el calendario.'
+    );
+  }
+
+  const todayIso = now.toISOString().slice(0, 10);
+  if (rawValue > todayIso) {
+    throw new ConsentPolicyError(
+      400,
+      'INVALID_BIRTH_DATE',
+      'La fecha de nacimiento no puede ser futura.'
+    );
+  }
+
+  return rawValue;
+}
+
 /**
  * Lista explicita de campos permitidos para actualizacion de datos personales opcionales.
+ * Cuando se indica `purpose`, restringe estrictamente al campo asociado a ese proposito.
  */
 export function sanitizePersonalDataSyncPayload(
-  rawPayload: unknown
+  rawPayload: unknown,
+  purpose?: PersonalConsentPurpose,
+  now: Date = new Date()
 ): PersonalDataSyncPayload {
   if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) {
     throw new ConsentPolicyError(
@@ -254,9 +323,16 @@ export function sanitizePersonalDataSyncPayload(
   }
 
   const input = rawPayload as Record<string, unknown>;
-  const allowedSet = new Set<string>(ALLOWED_PERSONAL_PROFILE_FIELDS);
+  const allowedFields: readonly string[] =
+    purpose === 'whatsapp_contact'
+      ? ['whatsapp']
+      : purpose === 'birthday_greetings'
+        ? ['birthDate']
+        : ALLOWED_PERSONAL_PROFILE_FIELDS;
+  const allowedSet = new Set<string>(allowedFields);
+  const keys = Object.keys(input);
 
-  for (const key of Object.keys(input)) {
+  for (const key of keys) {
     if (!allowedSet.has(key)) {
       throw new ConsentPolicyError(
         403,
@@ -266,18 +342,35 @@ export function sanitizePersonalDataSyncPayload(
     }
   }
 
-  const sanitized: PersonalDataSyncPayload = {};
-  if ('birthDate' in input) {
-    sanitized.birthDate =
-      input.birthDate === null || input.birthDate === undefined
-        ? null
-        : String(input.birthDate);
+  if (keys.length === 0) {
+    throw new ConsentPolicyError(
+      400,
+      'INVALID_PERSONAL_PAYLOAD',
+      'Debe incluirse al menos un campo valido para actualizar.'
+    );
   }
-  if ('whatsapp' in input) {
-    sanitized.whatsapp =
-      input.whatsapp === null || input.whatsapp === undefined
-        ? null
-        : String(input.whatsapp);
+
+  const sanitized: PersonalDataSyncPayload = {};
+  if ('birthDate' in input && input.birthDate !== undefined) {
+    sanitized.birthDate = assertValidBirthDate(input.birthDate, now);
+  }
+  if ('whatsapp' in input && input.whatsapp !== undefined) {
+    if (input.whatsapp !== null && typeof input.whatsapp !== 'string') {
+      throw new ConsentPolicyError(
+        400,
+        'INVALID_PERSONAL_PAYLOAD',
+        'El campo whatsapp debe ser texto valido o null.'
+      );
+    }
+    sanitized.whatsapp = input.whatsapp === null ? null : input.whatsapp;
+  }
+
+  if (!('birthDate' in sanitized) && !('whatsapp' in sanitized)) {
+    throw new ConsentPolicyError(
+      400,
+      'INVALID_PERSONAL_PAYLOAD',
+      'Debe incluirse al menos un campo valido para actualizar.'
+    );
   }
 
   return sanitized;
@@ -510,6 +603,8 @@ export async function grantHrSummaryConsentTx(
     source?: string;
   }
 ): Promise<DbHrSummaryRecord> {
+  assertLeaderConsentRole(params.actor);
+
   const existingRes = await executor.query<HrSummaryRow>(
     `SELECT * FROM mentorship_hr_summaries WHERE mentorship_id = $1 FOR UPDATE`,
     [params.mentorshipId]
@@ -571,6 +666,8 @@ export async function revokeHrSummaryConsentTx(
     source?: string;
   }
 ): Promise<DbHrSummaryRecord> {
+  assertLeaderConsentRole(params.actor);
+
   const existingRes = await executor.query<HrSummaryRow>(
     `SELECT * FROM mentorship_hr_summaries WHERE mentorship_id = $1 FOR UPDATE`,
     [params.mentorshipId]
@@ -640,6 +737,7 @@ export async function syncAuthorizedHrSummaryTx(
     payload: unknown;
   }
 ): Promise<DbHrSummaryRecord> {
+  assertLeaderConsentRole(params.actor);
   const sanitized = sanitizeHrSummarySyncPayload(params.payload);
 
   const existingRes = await executor.query<HrSummaryRow>(
@@ -852,10 +950,26 @@ export async function syncAuthorizedPersonalDataTx(
     purpose: PersonalConsentPurpose;
     clientConsentVersion: number;
     payload: unknown;
+    now?: Date;
   }
 ): Promise<void> {
   assertConsentOwner(params.actor, params.targetUserId, params.targetCompanyId);
-  const sanitized = sanitizePersonalDataSyncPayload(params.payload);
+  if (
+    params.purpose !== 'whatsapp_contact' &&
+    params.purpose !== 'birthday_greetings'
+  ) {
+    throw new ConsentPolicyError(
+      400,
+      'INVALID_PURPOSE',
+      'Proposito de consentimiento personal invalido.'
+    );
+  }
+
+  const sanitized = sanitizePersonalDataSyncPayload(
+    params.payload,
+    params.purpose,
+    params.now ?? new Date()
+  );
 
   const existingRes = await executor.query<PersonalConsentRow>(
     `SELECT * FROM user_consents WHERE user_id = $1 AND purpose = $2 FOR UPDATE`,
@@ -876,8 +990,10 @@ export async function syncAuthorizedPersonalDataTx(
     });
   }
 
-  const hasBirthDate = 'birthDate' in sanitized;
-  const hasWhatsapp = 'whatsapp' in sanitized;
+  const hasBirthDate =
+    params.purpose === 'birthday_greetings' && 'birthDate' in sanitized;
+  const hasWhatsapp =
+    params.purpose === 'whatsapp_contact' && 'whatsapp' in sanitized;
 
   await executor.query(
     `UPDATE users
@@ -888,9 +1004,9 @@ export async function syncAuthorizedPersonalDataTx(
     [
       params.targetUserId,
       hasBirthDate,
-      sanitized.birthDate ?? null,
+      hasBirthDate ? (sanitized.birthDate ?? null) : null,
       hasWhatsapp,
-      sanitized.whatsapp ?? null,
+      hasWhatsapp ? (sanitized.whatsapp ?? null) : null,
       params.targetCompanyId,
     ]
   );

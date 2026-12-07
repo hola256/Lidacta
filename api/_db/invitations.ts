@@ -19,6 +19,7 @@ import type {
 
 export const INVITATION_TTL_DAYS = 30;
 export const INVITATION_TTL_MS = INVITATION_TTL_DAYS * 24 * 60 * 60 * 1000;
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export class InvitationPolicyError extends Error {
   public readonly statusCode: 400 | 403 | 404 | 409;
@@ -456,9 +457,18 @@ export async function revokeInvitationTx(
     );
   }
 
+  const cleanInvitationId = String(params.invitationId || '').trim();
+  if (!cleanInvitationId || !UUID_REGEX.test(cleanInvitationId)) {
+    throw new InvitationPolicyError(
+      400,
+      'INVALID_INVITATION_ID',
+      'El identificador de la invitacion es obligatorio y debe tener formato UUID valido.'
+    );
+  }
+
   const invRes = await executor.query<InvitationDbRow>(
     `SELECT * FROM invitations WHERE id = $1 FOR UPDATE`,
-    [params.invitationId]
+    [cleanInvitationId]
   );
   const inv = invRes.rows[0];
   if (!inv) {
@@ -491,7 +501,7 @@ export async function revokeInvitationTx(
          revoked_at = $2
      WHERE id = $1
      RETURNING *`,
-    [params.invitationId, now.toISOString()]
+    [cleanInvitationId, now.toISOString()]
   );
 
   return mapInvitationRow(updated.rows[0]);

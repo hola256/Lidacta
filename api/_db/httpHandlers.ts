@@ -34,6 +34,7 @@ import {
 } from './invitations.js';
 import { PasswordPolicyError } from './password.js';
 import {
+  assertQuotaValuesValid,
   getLockedCompanySeatUsageTx,
   QuotaPolicyError,
   updateCompanyQuotasWithAuditTx,
@@ -365,12 +366,13 @@ export async function handleV2Companies(
           session.actor,
           requestedCompanyId
         );
+        assertQuotaValuesValid(body.leaderSeatLimit, body.hrSeatLimit);
         return updateCompanyQuotasWithAuditTx(tx, {
           companyId,
           actorUserId: session.actor.userId,
           actorRole: session.actor.role,
-          newLeaderSeatLimit: Number(body.leaderSeatLimit),
-          newHrSeatLimit: Number(body.hrSeatLimit),
+          newLeaderSeatLimit: body.leaderSeatLimit as number,
+          newHrSeatLimit: body.hrSeatLimit as number,
           reason: typeof body.reason === 'string' ? body.reason : undefined,
           now,
         });
@@ -806,6 +808,7 @@ export async function handleV2Consents(
             purpose,
             clientConsentVersion,
             payload: body.payload,
+            now,
           });
         }, dbOverride);
 

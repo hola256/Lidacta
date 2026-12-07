@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   assertCanReadPersonalData,
   assertConsentOwner,
+  assertValidBirthDate,
   ConsentPolicyError,
   evaluateHrSummarySyncVersion,
   evaluatePersonalConsentSyncVersion,
@@ -11,6 +12,7 @@ import {
   sanitizeHrSummarySyncPayload,
   sanitizePersonalDataSyncPayload,
   syncAuthorizedHrSummaryTx,
+  syncAuthorizedPersonalDataTx,
 } from '../api/_db/consent';
 import {
   DatabaseUnavailableError,
@@ -367,3 +369,135 @@ test('Etapa 1 Supabase Client: fail-closed 503 sin credenciales y sin exposicion
   // Verificar que el objeto de estado no contiene la URL ni credenciales
   assert.equal(JSON.stringify(serverlessStatus).includes('secret'), false);
 });
+
+test('Etapa 2 P0-1, P0-2 y P0-3: separacion estricta por proposito, validacion de birthDate y rol leader exclusivo en consentimientos RH', async () => {
+  const fixedNow = new Date('2026-12-07T12:00:00.000Z');
+
+  // P0-1: whatsapp_contact solo permite whatsapp; birthday_greetings solo permite birthDate; {} da 400
+  const onlyWa = sanitizePersonalDataSyncPayload({ whatsapp: '+525512345678' }, 'whatsapp_contact', fixedNow);
+  assert.equal(onlyWa.whatsapp, '+525512345678');
+  assert.equal(onlyWa.birthDate, undefined);
+
+  assert.throws(
+    () => sanitizePersonalDataSyncPayload({ birthDate: '1990-05-12' }, 'whatsapp_contact', fixedNow),
+    (err: unknown) => err instanceof ConsentPolicyError && err.statusCode === 403 && err.code === 'FORBIDDEN_PERSONAL_FIELD'
+  );
+  assert.throws(
+    () => sanitizePersonalDataSyncPayload({ whatsapp: '+525512345678', birthDate: '1990-05-12' }, 'whatsapp_contact', fixedNow),
+    (err: unknown) => err instanceof ConsentPolicyError && err.statusCode === 403 && err.code === 'FORBIDDEN_PERSONAL_FIELD'
+  );
+
+  const onlyBd = sanitizePersonalDataSyncPayload({ birthDate: '1990-05-12' }, 'birthday_greetings', fixedNow);
+  assert.equal(onlyBd.birthDate, '1990-05-12');
+  assert.equal(onlyBd.whatsapp, undefined);
+
+  assert.throws(
+    () => sanitizePersonalDataSyncPayload({ whatsapp: '+525512345678' }, 'birthday_greetings', fixedNow),
+    (err: unknown) => err instanceof ConsentPolicyError && err.statusCode === 403 && err.code === 'FORBIDDEN_PERSONAL_FIELD'
+  );
+  assert.throws(
+    () => sanitizePersonalDataSyncPayload({}, 'whatsapp_contact', fixedNow),
+    (err: unknown) => err instanceof ConsentPolicyError && err.statusCode === 400 && err.code === 'INVALID_PERSONAL_PAYLOAD'
+  );
+
+  // P0-2: formato estricto YYYY-MM-DD, existencia en calendario, rechazo de fechas futuras y soporte de null
+  assert.equal(assertValidBirthDate('1990-05-12', fixedNow), '1990-05-12');
+  assert.equal(assertValidBirthDate('2000-02-29', fixedNow), '2000-02-29'); // bisiesto valido
+  assert.equal(assertValidBirthDate(null, fixedNow), null);
+
+  for (const badDate of ['', '31/12/1990', '1990-2-5', '1990-02-30', '2025-02-29', '2026-04-31', '2026-12-08', 'abc', 19900512]) {
+    assert.throws(
+      () => assertValidBirthDate(badDate, fixedNow),
+      (err: unknown) => err instanceof ConsentPolicyError && err.statusCode === 400 && err.code === 'INVALID_BIRTH_DATE'
+    );
+  }
+
+  // Verificar que syncAuthorizedPersonalDataTx no ejecuta UPDATE cuando falla P0-1 o P0-2
+  const executedWrites: string[] = [];
+  const guardDb: DbQueryExecutor = {
+    async query<Row = Record<string, unknown>>(sql: string): Promise<DbQueryResult<Row>> {
+      const clean = sql.replace(/\s+/g, ' ').trim();
+      if (clean.startsWith('INSERT') || clean.startsWith('UPDATE') || clean.startsWith('DELETE')) {
+        executedWrites.push(clean);
+      }
+      if (clean.includes('FROM user_consents')) {
+        return {
+          rows: [
+            {
+              user_id: leaderActor.userId,
+              purpose: 'whatsapp_contact',
+              status: 'granted',
+              consent_version: 1,
+              legal_notice_version: 'v1',
+              granted_at: fixedNow,
+              revoked_at: null,
+              updated_at: fixedNow,
+            } as unknown as Row,
+          ],
+          rowCount: 1,
+        };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  };
+
+  await assert.rejects(
+    () =>
+      syncAuthorizedPersonalDataTx(guardDb, {
+        actor: leaderActor,
+        targetUserId: leaderActor.userId,
+        targetCompanyId: leaderActor.companyId,
+        purpose: 'whatsapp_contact',
+        clientConsentVersion: 1,
+        payload: { birthDate: '1990-05-12' },
+        now: fixedNow,
+      }),
+    (err: unknown) => err instanceof ConsentPolicyError && err.statusCode === 403 && err.code === 'FORBIDDEN_PERSONAL_FIELD'
+  );
+  await assert.rejects(
+    () =>
+      syncAuthorizedPersonalDataTx(guardDb, {
+        actor: leaderActor,
+        targetUserId: leaderActor.userId,
+        targetCompanyId: leaderActor.companyId,
+        purpose: 'birthday_greetings',
+        clientConsentVersion: 1,
+        payload: { birthDate: '1990-02-30' },
+        now: fixedNow,
+      }),
+    (err: unknown) => err instanceof ConsentPolicyError && err.statusCode === 400 && err.code === 'INVALID_BIRTH_DATE'
+  );
+  assert.equal(executedWrites.length, 0);
+
+  // P0-3: hrActor y adminActor rechazados en grant/revoke/sync HR sin escribir nada en BD
+  for (const nonLeader of [hrActor, adminActor]) {
+    await assert.rejects(
+      () =>
+        grantHrSummaryConsentTx(guardDb, {
+          actor: nonLeader,
+          mentorshipId: 'm_nuevo_sin_registro',
+        }),
+      (err: unknown) => err instanceof ConsentPolicyError && err.statusCode === 403 && err.code === 'FORBIDDEN_CONSENT_OWNER_ONLY'
+    );
+    await assert.rejects(
+      () =>
+        revokeHrSummaryConsentTx(guardDb, {
+          actor: nonLeader,
+          mentorshipId: 'm_nuevo_sin_registro',
+        }),
+      (err: unknown) => err instanceof ConsentPolicyError && err.statusCode === 403 && err.code === 'FORBIDDEN_CONSENT_OWNER_ONLY'
+    );
+    await assert.rejects(
+      () =>
+        syncAuthorizedHrSummaryTx(guardDb, {
+          actor: nonLeader,
+          mentorshipId: 'm_nuevo_sin_registro',
+          clientConsentVersion: 1,
+          payload: { learningSummary: 'Intento no autorizado' },
+        }),
+      (err: unknown) => err instanceof ConsentPolicyError && err.statusCode === 403 && err.code === 'FORBIDDEN_CONSENT_OWNER_ONLY'
+    );
+  }
+  assert.equal(executedWrites.length, 0);
+});
+
