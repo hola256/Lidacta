@@ -1,6 +1,14 @@
 // Vercel Serverless Function for /api/user/complete-profile
-// 100% self-contained: no external relative module imports to prevent ERR_MODULE_NOT_FOUND in Vercel
 import { Resend } from 'resend';
+import {
+  buildStagingSeedUsers,
+  isStrictlyIsolatedKvMode,
+  KvPolicyError,
+  readUsersFromKv,
+  resolveKvEnvironmentMode,
+  writeUsersToKv,
+  type KvRuntimeDeps,
+} from '../_db/kvConfig.js';
 
 function generateInviteEmailHtml(user: { name: string; email: string; companyName?: string }, directUrl: string): string {
   const currentYear = new Date().getFullYear();
@@ -309,43 +317,15 @@ function writeDurableFile(users: UserProfile[]) {
   } catch {}
 }
 
-async function getFromKv(): Promise<UserProfile[] | null> {
-  const kvUrl = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
-  const kvToken = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
-  if (!kvUrl || !kvToken) return null;
-  try {
-    const res = await fetch(`${kvUrl}/get/lidacta_users`, {
-      headers: { Authorization: `Bearer ${kvToken}` },
-      cache: 'no-store',
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data && data.result) {
-        const parsed = typeof data.result === 'string' ? JSON.parse(data.result) : data.result;
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    }
-  } catch (err) {
-    console.warn('[Vercel KV] Error reading users:', err);
-  }
-  return null;
+async function getFromKv(deps?: KvRuntimeDeps): Promise<UserProfile[] | null> {
+  return readUsersFromKv<UserProfile>(deps);
 }
 
-async function saveToKv(users: UserProfile[]): Promise<boolean> {
-  const kvUrl = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
-  const kvToken = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
-  if (!kvUrl || !kvToken) return false;
-  try {
-    const res = await fetch(`${kvUrl}/set/lidacta_users`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${kvToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify(users),
-    });
-    return res.ok;
-  } catch (err) {
-    console.warn('[Vercel KV] Error writing users:', err);
-    return false;
-  }
+async function saveToKv(
+  users: UserProfile[],
+  deps?: KvRuntimeDeps
+): Promise<boolean> {
+  return writeUsersToKv<UserProfile>(users, deps);
 }
 
 async function getFromSupabase(): Promise<UserProfile[] | null> {
@@ -391,12 +371,30 @@ async function saveToSupabase(users: UserProfile[]): Promise<boolean> {
   }
 }
 
-async function loadUsers(): Promise<{ users: UserProfile[]; source: string }> {
-  const kvUsers = await getFromKv();
+async function loadUsers(
+  deps?: KvRuntimeDeps
+): Promise<{ users: UserProfile[]; source: string }> {
+  const env = deps?.env ?? process.env;
+  const mode = resolveKvEnvironmentMode(env);
+  const strictIsolation = isStrictlyIsolatedKvMode(mode);
+
+  const kvUsers = await getFromKv(deps);
   if (kvUsers) {
-    memoryUsers = kvUsers;
-    writeDurableFile(kvUsers);
-    return { users: kvUsers, source: 'Vercel KV (Upstash)' };
+    if (!strictIsolation) {
+      memoryUsers = kvUsers;
+      writeDurableFile(kvUsers);
+    }
+    return {
+      users: kvUsers,
+      source:
+        mode === 'staging' ? 'Upstash Redis (Staging)' : 'Vercel KV (Upstash)',
+    };
+  }
+  if (strictIsolation) {
+    return {
+      users: buildStagingSeedUsers(env),
+      source: 'Semilla Inicial Staging',
+    };
   }
   const sbUsers = await getFromSupabase();
   if (sbUsers) {
@@ -412,16 +410,26 @@ async function loadUsers(): Promise<{ users: UserProfile[]; source: string }> {
   return { users: memoryUsers, source: 'Base de Datos Central' };
 }
 
-async function persistUsers(users: UserProfile[]) {
+async function persistUsers(users: UserProfile[], deps?: KvRuntimeDeps) {
+  const env = deps?.env ?? process.env;
+  const mode = resolveKvEnvironmentMode(env);
+  if (isStrictlyIsolatedKvMode(mode)) {
+    await saveToKv(users, deps);
+    return;
+  }
   memoryUsers = users;
   writeDurableFile(users);
-  await saveToKv(users);
+  await saveToKv(users, deps);
   await saveToSupabase(users);
 }
 
 export const maxDuration = 60; // 60 segundos de timeout
 
-export default async function handler(req: any, res: any) {
+export default async function handler(
+  req: any,
+  res: any,
+  runtimeDeps?: KvRuntimeDeps
+) {
   try {
     res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -530,7 +538,7 @@ export default async function handler(req: any, res: any) {
 
     const { userId, email, companyId, companyName, area, birthDate, directReports, whatsapp, position } = body || {};
 
-    const { users } = await loadUsers();
+    const { users } = await loadUsers(runtimeDeps);
     const cleanEmail = (email || '').trim().toLowerCase();
 
     const targetIdx = users.findIndex(
@@ -566,8 +574,11 @@ export default async function handler(req: any, res: any) {
       };
 
       try {
-        await persistUsers(users);
+        await persistUsers(users, runtimeDeps);
       } catch (persistErr) {
+        if (persistErr instanceof KvPolicyError) {
+          throw persistErr;
+        }
         console.error('[PROFILE_ERROR] Error persistiendo usuario:', persistErr);
       }
 
@@ -613,8 +624,12 @@ export default async function handler(req: any, res: any) {
 
     users.unshift(newCompletedUser);
     try {
-      await persistUsers(users);
-    } catch {}
+      await persistUsers(users, runtimeDeps);
+    } catch (persistErr) {
+      if (persistErr instanceof KvPolicyError) {
+        throw persistErr;
+      }
+    }
 
     return res.status(200).json({
       success: true,
@@ -623,6 +638,14 @@ export default async function handler(req: any, res: any) {
       users,
     });
   } catch (err: any) {
+    if (err instanceof KvPolicyError) {
+      console.error(`[KV_POLICY_ERROR]: /api/user/complete-profile (${err.code}):`, err.message);
+      return res.status(err.statusCode).json({
+        success: false,
+        error: err.code,
+        message: err.message,
+      });
+    }
     console.error('[PROFILE_ERROR]:', err);
     return res.status(200).json({
       success: false,

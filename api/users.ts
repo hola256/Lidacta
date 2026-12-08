@@ -1,4 +1,13 @@
 import { Resend } from 'resend';
+import {
+  buildStagingSeedUsers,
+  isStrictlyIsolatedKvMode,
+  KvPolicyError,
+  readUsersFromKv,
+  resolveKvEnvironmentMode,
+  writeUsersToKv,
+  type KvRuntimeDeps,
+} from './_db/kvConfig.js';
 
 // Vercel Serverless Function for /api/users
 // Supports Vercel KV (Upstash Redis), Supabase, and central serverless persistence.
@@ -219,53 +228,16 @@ function writeDurableFile(users: UserProfile[]) {
 }
 
 // Helper: Read users from Vercel KV or Upstash Redis
-async function getFromKv(): Promise<UserProfile[] | null> {
-  const kvUrl = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
-  const kvToken = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
-
-  if (!kvUrl || !kvToken) return null;
-
-  try {
-    const res = await fetch(`${kvUrl}/get/lidacta_users`, {
-      headers: { Authorization: `Bearer ${kvToken}` },
-      cache: 'no-store',
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data && data.result) {
-        const parsed = typeof data.result === 'string' ? JSON.parse(data.result) : data.result;
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed;
-        }
-      }
-    }
-  } catch (err) {
-    console.warn('[Vercel KV] Error reading users:', err);
-  }
-  return null;
+async function getFromKv(deps?: KvRuntimeDeps): Promise<UserProfile[] | null> {
+  return readUsersFromKv<UserProfile>(deps);
 }
 
 // Helper: Write users to Vercel KV or Upstash Redis
-async function saveToKv(users: UserProfile[]): Promise<boolean> {
-  const kvUrl = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
-  const kvToken = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
-
-  if (!kvUrl || !kvToken) return false;
-
-  try {
-    const res = await fetch(`${kvUrl}/set/lidacta_users`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${kvToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(users),
-    });
-    return res.ok;
-  } catch (err) {
-    console.warn('[Vercel KV] Error writing users:', err);
-    return false;
-  }
+async function saveToKv(
+  users: UserProfile[],
+  deps?: KvRuntimeDeps
+): Promise<boolean> {
+  return writeUsersToKv<UserProfile>(users, deps);
 }
 
 // Helper: Read users from Supabase REST API
@@ -323,15 +295,27 @@ async function saveToSupabase(users: UserProfile[]): Promise<boolean> {
   }
 }
 
-async function loadUsers(): Promise<{ users: UserProfile[]; source: string }> {
+async function loadUsers(
+  deps?: KvRuntimeDeps
+): Promise<{ users: UserProfile[]; source: string }> {
+  const env = deps?.env ?? process.env;
+  const mode = resolveKvEnvironmentMode(env);
+  const strictIsolation = isStrictlyIsolatedKvMode(mode);
+
   let loadedUsers: UserProfile[] | null = null;
   let source = 'Base de Datos Central';
 
-  // 1. Try Vercel KV / Upstash Redis
-  const kvUsers = await getFromKv();
+  // 1. Try Vercel KV / Upstash Redis (throws KvPolicyError fail-closed in Staging/Preview)
+  const kvUsers = await getFromKv(deps);
   if (kvUsers) {
     loadedUsers = kvUsers;
-    source = 'Vercel KV (Upstash)';
+    source =
+      mode === 'staging' ? 'Upstash Redis (Staging)' : 'Vercel KV (Upstash)';
+  } else if (strictIsolation) {
+    // En Staging, si la clave lidacta_users aun esta vacia en Redis Staging,
+    // se usa exclusivamente la semilla ficticia de Staging (fail-closed si falta STAGING_ADMIN_PASSWORD).
+    loadedUsers = buildStagingSeedUsers(env);
+    source = 'Semilla Inicial Staging';
   } else {
     // 2. Try Supabase
     const sbUsers = await getFromSupabase();
@@ -351,46 +335,55 @@ async function loadUsers(): Promise<{ users: UserProfile[]; source: string }> {
     }
   }
 
-  // Ensure administrator account (hola@lidacta.com) always has valid official password and current admin email
-  let hasAdmin = false;
-  const adminPassword = process.env.ADMIN_PASSWORD || 'Admin_Auth_Secured_2026';
-  loadedUsers = loadedUsers.map((u) => {
-    if (u.id === 'user_admin_tania') {
-      hasAdmin = true;
-      const updatedEmail =
-        u.email.toLowerCase() === 'hola@taniapadierna.com' ? 'hola@lidacta.com' : u.email;
-      return {
-        ...u,
-        email: updatedEmail || 'hola@lidacta.com',
-        password: u.password || adminPassword,
-      };
-    }
-    if (u.email.toLowerCase() === 'hola@lidacta.com') {
-      hasAdmin = true;
-      return {
-        ...u,
-        password: u.password || adminPassword,
-      };
-    }
-    return u;
-  });
-
-  if (!hasAdmin) {
-    loadedUsers.unshift({
-      ...DEFAULT_USERS[0],
-      password: adminPassword,
+  if (!strictIsolation) {
+    // Ensure administrator account (hola@lidacta.com) always has valid official password and current admin email (Production/Local only)
+    let hasAdmin = false;
+    const adminPassword = env.ADMIN_PASSWORD || 'Admin_Auth_Secured_2026';
+    loadedUsers = loadedUsers.map((u) => {
+      if (u.id === 'user_admin_tania') {
+        hasAdmin = true;
+        const updatedEmail =
+          u.email.toLowerCase() === 'hola@taniapadierna.com' ? 'hola@lidacta.com' : u.email;
+        return {
+          ...u,
+          email: updatedEmail || 'hola@lidacta.com',
+          password: u.password || adminPassword,
+        };
+      }
+      if (u.email.toLowerCase() === 'hola@lidacta.com') {
+        hasAdmin = true;
+        return {
+          ...u,
+          password: u.password || adminPassword,
+        };
+      }
+      return u;
     });
-  }
 
-  memoryUsers = loadedUsers;
-  writeDurableFile(loadedUsers);
+    if (!hasAdmin) {
+      loadedUsers.unshift({
+        ...DEFAULT_USERS[0],
+        password: adminPassword,
+      });
+    }
+
+    memoryUsers = loadedUsers;
+    writeDurableFile(loadedUsers);
+  }
   return { users: loadedUsers, source };
 }
 
-async function persistUsers(users: UserProfile[]) {
+async function persistUsers(users: UserProfile[], deps?: KvRuntimeDeps) {
+  const env = deps?.env ?? process.env;
+  const mode = resolveKvEnvironmentMode(env);
+  if (isStrictlyIsolatedKvMode(mode)) {
+    await saveToKv(users, deps);
+    return;
+  }
+
   memoryUsers = users;
   writeDurableFile(users);
-  await saveToKv(users);
+  await saveToKv(users, deps);
   await saveToSupabase(users);
 }
 
@@ -457,7 +450,11 @@ function generateInviteEmailHtml(user: { name: string; email: string; companyNam
 
 export { loadUsers, persistUsers, DEFAULT_USERS };
 
-export default async function handler(req: any, res: any) {
+export default async function handler(
+  req: any,
+  res: any,
+  runtimeDeps?: KvRuntimeDeps
+) {
   // CORS Configuration
   res.setHeader('Access-Control-Allow-Credentials', 'true');
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -567,7 +564,7 @@ export default async function handler(req: any, res: any) {
       }
     }
 
-    const { users, source } = await loadUsers();
+    const { users, source } = await loadUsers(runtimeDeps);
 
     // GET: List users
     if (req.method === 'GET') {
@@ -597,7 +594,7 @@ export default async function handler(req: any, res: any) {
         return res.status(404).json({ success: false, message: 'Usuario no encontrado en la Base de Datos Central.' });
       }
 
-      await persistUsers(filtered);
+      await persistUsers(filtered, runtimeDeps);
       return res.status(200).json({
         success: true,
         deletedId: deleteId,
@@ -643,7 +640,7 @@ export default async function handler(req: any, res: any) {
         ...updatesToApply,
       };
 
-      await persistUsers(users);
+      await persistUsers(users, runtimeDeps);
 
       return res.status(200).json({
         success: true,
@@ -683,7 +680,7 @@ export default async function handler(req: any, res: any) {
           ...mergedUpdates,
           email: cleanEmail,
         };
-        await persistUsers(users);
+        await persistUsers(users, runtimeDeps);
         return res.status(200).json({
           success: true,
           user: users[existingIndex],
@@ -725,7 +722,7 @@ export default async function handler(req: any, res: any) {
 
       // Persist user first to guarantee seamless registration
       users.unshift(newUser);
-      await persistUsers(users);
+      await persistUsers(users, runtimeDeps);
 
       // Welcome email dispatch is strictly and exclusively handled by /api/register to prevent duplicate emails.
       return res.status(200).json({
@@ -738,6 +735,14 @@ export default async function handler(req: any, res: any) {
 
     return res.status(405).json({ success: false, message: 'Método HTTP no permitido.' });
   } catch (error: any) {
+    if (error instanceof KvPolicyError) {
+      console.error(`[KV_POLICY_ERROR]: /api/users (${error.code}):`, error.message);
+      return res.status(error.statusCode).json({
+        success: false,
+        error: error.code,
+        message: error.message,
+      });
+    }
     console.error('[REGISTER_ERROR]: Error en /api/users:', error);
     const errorMessage = error?.message || (typeof error === 'string' ? error : 'Error en la Base de Datos Central');
     return res.status(200).json({
