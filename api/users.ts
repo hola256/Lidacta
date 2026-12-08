@@ -315,6 +315,16 @@ async function loadUsers(
     // En Staging, si la clave lidacta_users aun esta vacia en Redis Staging,
     // se usa exclusivamente la semilla ficticia de Staging (fail-closed si falta STAGING_ADMIN_PASSWORD).
     loadedUsers = buildStagingSeedUsers(env);
+    if (mode === 'staging') {
+      const persisted = await saveToKv(loadedUsers, deps);
+      if (!persisted) {
+        throw new KvPolicyError(
+          502,
+          'KV_PERSISTENCE_ERROR',
+          'No fue posible persistir la semilla inicial de Staging en Upstash Redis.'
+        );
+      }
+    }
     source = 'Semilla Inicial Staging';
   } else {
     // 2. Try Supabase
