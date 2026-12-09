@@ -151,10 +151,121 @@ export async function withSupabaseTransaction<T>(
   }
 
   const pool = getSupabasePool(env);
+  const connectStartedAt = Date.now();
   let client: PoolClient;
   try {
     client = await pool.connect();
-  } catch {
+  } catch (err) {
+    const elapsedMs = Date.now() - connectStartedAt;
+    const cfg = resolveConnectionConfig(env);
+
+    let hostname: string | null = null;
+    let port: string | null = null;
+    let uriValid = false;
+    if (cfg.connectionString) {
+      try {
+        const parsed = new URL(cfg.connectionString);
+        hostname = parsed.hostname || null;
+        port = parsed.port || null;
+        uriValid =
+          parsed.protocol === 'postgresql:' || parsed.protocol === 'postgres:';
+      } catch {
+        uriValid = false;
+      }
+    }
+
+    const errRecord =
+      err && typeof err === 'object' ? (err as Record<string, unknown>) : {};
+    const firstSubError =
+      Array.isArray(errRecord.errors) &&
+      errRecord.errors.length > 0 &&
+      errRecord.errors[0] &&
+      typeof errRecord.errors[0] === 'object'
+        ? (errRecord.errors[0] as Record<string, unknown>)
+        : null;
+    const causeRecord =
+      errRecord.cause && typeof errRecord.cause === 'object'
+        ? (errRecord.cause as Record<string, unknown>)
+        : null;
+
+    const pickSafeTag = (val: unknown, maxLen: number): string | null =>
+      typeof val === 'string' &&
+      val.length > 0 &&
+      val.length <= maxLen &&
+      !/[:/@\s]/.test(val)
+        ? val
+        : null;
+
+    const rawCode =
+      pickSafeTag(errRecord.code, 64) ||
+      pickSafeTag(firstSubError?.code, 64) ||
+      pickSafeTag(causeRecord?.code, 64);
+
+    const rawSyscall =
+      pickSafeTag(errRecord.syscall, 32) ||
+      pickSafeTag(firstSubError?.syscall, 32) ||
+      pickSafeTag(causeRecord?.syscall, 32);
+
+    const inMemoryMsg =
+      typeof errRecord.message === 'string'
+        ? errRecord.message.toLowerCase()
+        : '';
+
+    let classification = 'unknown_connection_error';
+    if (!uriValid) {
+      classification = 'invalid_or_malformed_uri';
+    } else if (rawCode === 'ENOTFOUND' || rawCode === 'EAI_AGAIN') {
+      classification = 'dns_hostname_error';
+    } else if (
+      rawCode === 'ECONNREFUSED' ||
+      rawCode === 'ETIMEDOUT' ||
+      rawCode === 'ECONNRESET' ||
+      rawCode === 'ENETUNREACH' ||
+      rawCode === 'EHOSTUNREACH'
+    ) {
+      classification = 'port_or_network_error';
+    } else if (
+      rawCode === 'SELF_SIGNED_CERT_IN_CHAIN' ||
+      rawCode === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
+      rawCode === 'DEPTH_ZERO_SELF_SIGNED_CERT' ||
+      rawCode === 'CERT_HAS_EXPIRED' ||
+      rawCode === 'ERR_TLS_CERT_ALTNAME_INVALID' ||
+      (rawCode && (rawCode.startsWith('ERR_TLS') || rawCode.startsWith('ERR_SSL'))) ||
+      inMemoryMsg.includes('certificate') ||
+      inMemoryMsg.includes('self-signed') ||
+      inMemoryMsg.includes('ssl') ||
+      inMemoryMsg.includes('tls')
+    ) {
+      classification = 'tls_ssl_error';
+    } else if (
+      rawCode === '28P01' ||
+      rawCode === '28000' ||
+      inMemoryMsg.includes('password authentication') ||
+      inMemoryMsg.includes('tenant or user not found') ||
+      inMemoryMsg.includes('authentication')
+    ) {
+      classification = 'auth_or_tenant_error';
+    } else if (rawCode === '3D000') {
+      classification = 'database_not_found';
+    } else if (rawCode === 'XX000') {
+      classification = 'pooler_or_pg_internal_error';
+    } else if (inMemoryMsg.includes('timeout')) {
+      classification = 'connection_timeout';
+    }
+
+    console.error('[SupabasePool] DB_CONNECTION_ERROR', {
+      errorCode: rawCode,
+      classification,
+      ...(rawSyscall ? { syscall: rawSyscall } : {}),
+      hostname,
+      port,
+      uriValid,
+      elapsedMs,
+      sslEnabled: cfg.sslEnabled,
+      rejectUnauthorized: cfg.sslRejectUnauthorized,
+      sourceEnv: cfg.sourceEnv,
+    });
+
     throw new DatabaseUnavailableError(
       'DB_CONNECTION_ERROR',
       'No fue posible conectar con Supabase PostgreSQL (politica fail-closed).'
