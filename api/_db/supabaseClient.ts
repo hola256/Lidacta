@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Pool, type PoolClient, type PoolConfig } from 'pg';
 import type { DbQueryExecutor, DbQueryResult } from './types.js';
 
@@ -20,18 +21,143 @@ export interface SupabasePoolStatus {
   sourceEnv: 'SUPABASE_DB_POOLER_URL' | 'DATABASE_URL' | null;
   sslEnabled: boolean;
   sslRejectUnauthorized: boolean;
+  hasCustomCa: boolean;
   serverlessMode: boolean;
   maxPoolSize: number;
 }
 
+const URI_SSL_OVERRIDE_PARAMS = [
+  'ssl',
+  'sslmode',
+  'sslrootcert',
+  'sslcert',
+  'sslkey',
+  'sslnegotiation',
+] as const;
+
+const PEM_BLOCK_REGEX =
+  /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g;
+
+function extractValidPemCertificate(candidate: string): string | null {
+  const trimmed = candidate.trim();
+  const unwrapped =
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+      ? trimmed.slice(1, -1).trim()
+      : trimmed;
+
+  const blocks = unwrapped.match(PEM_BLOCK_REGEX);
+  if (!blocks || blocks.length === 0) {
+    return null;
+  }
+
+  const remainder = unwrapped.replace(PEM_BLOCK_REGEX, '').trim();
+  if (remainder.length > 0) {
+    return null;
+  }
+
+  const validatedBlocks: string[] = [];
+  for (const rawBlock of blocks) {
+    const block = rawBlock.trim();
+    try {
+      // Valida estructura X.509 real de cada certificado de la cadena
+      new crypto.X509Certificate(block);
+      validatedBlocks.push(block);
+    } catch {
+      return null;
+    }
+  }
+
+  return validatedBlocks.join('\n');
+}
+
+function normalizeNewlines(value: string): string {
+  return value
+    .replace(/\\r\\n/g, '\n')
+    .replace(/\\n/g, '\n')
+    .replace(/\r\n/g, '\n')
+    .trim();
+}
+
+function decodeStrictBase64Utf8(raw: string): string | null {
+  const compact = raw.replace(/\s+/g, '');
+  if (
+    compact.length === 0 ||
+    compact.length % 4 !== 0 ||
+    !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(
+      compact
+    )
+  ) {
+    return null;
+  }
+
+  try {
+    const bytes = Buffer.from(compact, 'base64');
+    if (bytes.length === 0 || bytes.toString('base64') !== compact) {
+      return null;
+    }
+    return bytes.toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeCaCertificate(raw?: string): {
+  ca: string | null;
+  configured: boolean;
+  valid: boolean;
+} {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    return { ca: null, configured: false, valid: false };
+  }
+
+  const normalizedDirect = normalizeNewlines(trimmed);
+  const directPem = extractValidPemCertificate(normalizedDirect);
+  if (directPem) {
+    return { ca: directPem, configured: true, valid: true };
+  }
+
+  const decodedText = decodeStrictBase64Utf8(trimmed);
+  if (decodedText) {
+    const decodedPem = extractValidPemCertificate(normalizeNewlines(decodedText));
+    if (decodedPem) {
+      return { ca: decodedPem, configured: true, valid: true };
+    }
+  }
+
+  return { ca: null, configured: true, valid: false };
+}
+
+export function sanitizeConnectionStringSslParams(
+  connectionString: string
+): string {
+  try {
+    const parsed = new URL(connectionString);
+    let modified = false;
+    for (const param of URI_SSL_OVERRIDE_PARAMS) {
+      if (parsed.searchParams.has(param)) {
+        parsed.searchParams.delete(param);
+        modified = true;
+      }
+    }
+    return modified ? parsed.toString() : connectionString;
+  } catch {
+    return connectionString;
+  }
+}
+
 let cachedPool: Pool | null = null;
-let cachedConnectionString: string | null = null;
+let cachedPoolKey: string | null = null;
 
 function resolveConnectionConfig(env: NodeJS.ProcessEnv = process.env): {
   connectionString: string | null;
   sourceEnv: 'SUPABASE_DB_POOLER_URL' | 'DATABASE_URL' | null;
   sslEnabled: boolean;
   sslRejectUnauthorized: boolean;
+  sslCa: string | null;
+  caCertConfigured: boolean;
+  caCertValid: boolean;
   serverlessMode: boolean;
   maxPoolSize: number;
 } {
@@ -50,8 +176,8 @@ function resolveConnectionConfig(env: NodeJS.ProcessEnv = process.env): {
         connectionString.includes('127.0.0.1'))
   );
   const sslEnabled = !isLocalHost;
-  const sslRejectUnauthorized =
-    env.SUPABASE_DB_SSL_REJECT_UNAUTHORIZED !== 'false';
+  const sslRejectUnauthorized = true;
+  const caResult = normalizeCaCertificate(env.SUPABASE_DB_CA_CERT);
   const serverlessMode = Boolean(env.VERCEL);
   const maxPoolSize = serverlessMode ? 1 : 5;
 
@@ -60,14 +186,42 @@ function resolveConnectionConfig(env: NodeJS.ProcessEnv = process.env): {
     sourceEnv,
     sslEnabled,
     sslRejectUnauthorized,
+    sslCa: caResult.ca,
+    caCertConfigured: caResult.configured,
+    caCertValid: caResult.valid,
     serverlessMode,
     maxPoolSize,
   };
 }
 
+function buildPoolCacheKey(params: {
+  connectionString: string;
+  sslEnabled: boolean;
+  sslRejectUnauthorized: boolean;
+  sslCa: string | null;
+  maxPoolSize: number;
+}): string {
+  const caFingerprint = params.sslCa
+    ? crypto.createHash('sha256').update(params.sslCa, 'utf8').digest('hex')
+    : 'none';
+  return crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify({
+        connectionString: params.connectionString,
+        sslEnabled: params.sslEnabled,
+        sslRejectUnauthorized: params.sslRejectUnauthorized,
+        caFingerprint,
+        maxPoolSize: params.maxPoolSize,
+      }),
+      'utf8'
+    )
+    .digest('hex');
+}
+
 /**
  * Informa si la configuracion local hacia Supabase PostgreSQL esta lista,
- * sin exponer credenciales ni cadenas de conexion.
+ * sin exponer credenciales, certificados ni cadenas de conexion.
  */
 export function getSupabaseConnectionStatus(
   env: NodeJS.ProcessEnv = process.env
@@ -78,6 +232,7 @@ export function getSupabaseConnectionStatus(
     sourceEnv: cfg.sourceEnv,
     sslEnabled: cfg.sslEnabled,
     sslRejectUnauthorized: cfg.sslRejectUnauthorized,
+    hasCustomCa: Boolean(cfg.sslCa),
     serverlessMode: cfg.serverlessMode,
     maxPoolSize: cfg.maxPoolSize,
   };
@@ -94,14 +249,21 @@ export function buildPgPoolConfig(
     );
   }
 
+  const effectiveConnectionString = cfg.sslEnabled
+    ? sanitizeConnectionStringSslParams(cfg.connectionString)
+    : cfg.connectionString;
+
   return {
-    connectionString: cfg.connectionString,
+    connectionString: effectiveConnectionString,
     max: cfg.maxPoolSize,
     idleTimeoutMillis: 10_000,
     connectionTimeoutMillis: 5_000,
     allowExitOnIdle: true,
     ssl: cfg.sslEnabled
-      ? { rejectUnauthorized: cfg.sslRejectUnauthorized }
+      ? {
+          rejectUnauthorized: true,
+          ...(cfg.sslCa ? { ca: cfg.sslCa } : {}),
+        }
       : false,
   };
 }
@@ -115,12 +277,28 @@ export function getSupabasePool(env: NodeJS.ProcessEnv = process.env): Pool {
     );
   }
 
-  if (cachedPool && cachedConnectionString === cfg.connectionString) {
+  const effectiveConnectionString = cfg.sslEnabled
+    ? sanitizeConnectionStringSslParams(cfg.connectionString)
+    : cfg.connectionString;
+  const nextPoolKey = buildPoolCacheKey({
+    connectionString: effectiveConnectionString,
+    sslEnabled: cfg.sslEnabled,
+    sslRejectUnauthorized: cfg.sslRejectUnauthorized,
+    sslCa: cfg.sslCa,
+    maxPoolSize: cfg.maxPoolSize,
+  });
+
+  if (cachedPool && cachedPoolKey === nextPoolKey) {
     return cachedPool;
   }
 
+  if (cachedPool) {
+    const stalePool = cachedPool;
+    stalePool.end().catch(() => undefined);
+  }
+
   cachedPool = new Pool(buildPgPoolConfig(env));
-  cachedConnectionString = cfg.connectionString;
+  cachedPoolKey = nextPoolKey;
   return cachedPool;
 }
 
@@ -128,7 +306,7 @@ export async function resetSupabasePoolForTests(): Promise<void> {
   if (cachedPool) {
     const poolToClose = cachedPool;
     cachedPool = null;
-    cachedConnectionString = null;
+    cachedPoolKey = null;
     await poolToClose.end().catch(() => undefined);
   }
 }
@@ -263,6 +441,8 @@ export async function withSupabaseTransaction<T>(
       elapsedMs,
       sslEnabled: cfg.sslEnabled,
       rejectUnauthorized: cfg.sslRejectUnauthorized,
+      caCertConfigured: cfg.caCertConfigured,
+      caCertValid: cfg.caCertValid,
       sourceEnv: cfg.sourceEnv,
     });
 
