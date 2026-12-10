@@ -359,9 +359,9 @@ class RouterTestDb {
   }
 }
 
-test('Bloque 1: el inventario de Serverless Functions en /api no excede 12 (temporalmente 11 con diagnostico Argon2id en staging)', () => {
+test('Bloque 1: el inventario de Serverless Functions en /api no excede 12 (exactamente 10)', () => {
   const functions = collectServerlessFunctionFiles(path.join(ROOT_DIR, 'api'));
-  assert.equal(functions.length, 11);
+  assert.equal(functions.length, 10);
   assert.ok(functions.length <= 12);
   assert.deepEqual(functions, [
     'api/admin.ts',
@@ -371,7 +371,6 @@ test('Bloque 1: el inventario de Serverless Functions en /api no excede 12 (temp
     'api/register.ts',
     'api/send-email.ts',
     'api/send.ts',
-    'api/staging-argon2-check.ts',
     'api/user/complete-profile.ts',
     'api/users.ts',
     'api/v2.ts',
