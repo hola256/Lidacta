@@ -32,6 +32,11 @@ import {
   InvitationPolicyError,
   revokeInvitationTx,
 } from './invitations.js';
+import {
+  createCompanyTx,
+  listCompaniesForActorTx,
+  updateCompanyContextTx,
+} from './companies.js';
 import { PasswordPolicyError } from './password.js';
 import {
   assertQuotaValuesValid,
@@ -46,6 +51,7 @@ import {
   RbacPolicyError,
   requireRole,
   resolveScopedCompanyId,
+  updateUserProfileTx,
 } from './rbac.js';
 import {
   DatabaseUnavailableError,
@@ -217,9 +223,15 @@ export async function handleV2Auth(
         user: {
           id: authState.session.actor.userId,
           companyId: authState.session.actor.companyId,
+          companyName: authState.session.companyName,
           role: authState.session.actor.role,
           email: authState.session.userEmail,
           name: authState.session.userName,
+          position: authState.session.position ?? undefined,
+          area: authState.session.area ?? undefined,
+          directReports: authState.session.directReports ?? undefined,
+          avatarUrl: authState.session.avatarUrl ?? undefined,
+          isProfileCompleted: authState.session.isProfileCompleted,
           accountClassification: authState.session.accountClassification,
         },
         csrfToken: authState.csrfToken || null,
@@ -256,9 +268,15 @@ export async function handleV2Auth(
         user: {
           id: result.session.actor.userId,
           companyId: result.session.actor.companyId,
+          companyName: result.session.companyName,
           role: result.session.actor.role,
           email: result.session.userEmail,
           name: result.session.userName,
+          position: result.session.position ?? undefined,
+          area: result.session.area ?? undefined,
+          directReports: result.session.directReports ?? undefined,
+          avatarUrl: result.session.avatarUrl ?? undefined,
+          isProfileCompleted: result.session.isProfileCompleted,
           accountClassification: result.session.accountClassification,
         },
         csrfToken: result.csrfToken,
@@ -330,7 +348,7 @@ export async function handleV2Companies(
   dbOverride?: DbQueryExecutor,
   now: Date = new Date()
 ): Promise<void> {
-  applySafeCorsHeaders(req, res, 'GET,PATCH,OPTIONS');
+  applySafeCorsHeaders(req, res, 'GET,POST,PATCH,OPTIONS');
   if (req.method === 'OPTIONS') {
     res.status(204).end();
     return;
@@ -338,27 +356,116 @@ export async function handleV2Companies(
 
   try {
     const body = parseJsonBody(req.body);
+    const scope = getQueryParam(req, 'scope');
+    const action = getQueryParam(req, 'action');
     const requestedCompanyId =
       getQueryParam(req, 'companyId') ??
       (typeof body.companyId === 'string' ? body.companyId : undefined);
 
     if (req.method === 'GET') {
-      const data = await withSupabaseTransaction(async (tx) => {
+      if (requestedCompanyId && scope !== 'catalog') {
+        const data = await withSupabaseTransaction(async (tx) => {
+          const { session } = await authenticateFromRequestTx(tx, req, now);
+          requireRole(session.actor, ['admin', 'hr']);
+          const companyId = resolveScopedCompanyId(
+            session.actor,
+            requestedCompanyId
+          );
+          return getLockedCompanySeatUsageTx(tx, companyId, now);
+        }, dbOverride);
+
+        res.status(200).json({ success: true, ...data });
+        return;
+      }
+
+      const companies = await withSupabaseTransaction(async (tx) => {
         const { session } = await authenticateFromRequestTx(tx, req, now);
-        requireRole(session.actor, ['admin', 'hr']);
-        const companyId = resolveScopedCompanyId(
-          session.actor,
-          requestedCompanyId
-        );
-        return getLockedCompanySeatUsageTx(tx, companyId, now);
+        requireRole(session.actor, ['admin', 'hr', 'leader']);
+        return listCompaniesForActorTx(tx, session.actor);
       }, dbOverride);
 
-      res.status(200).json({ success: true, ...data });
+      res.status(200).json({ success: true, companies });
+      return;
+    }
+
+    if (req.method === 'POST') {
+      verifyCsrfProtection(req);
+      const company = await withSupabaseTransaction(async (tx) => {
+        const { session } = await authenticateFromRequestTx(tx, req, now);
+        return createCompanyTx(tx, {
+          actor: session.actor,
+          id: typeof body.id === 'string' ? body.id : undefined,
+          name: String(body.name || ''),
+          leaderSeatLimit:
+            body.leaderSeatLimit !== undefined
+              ? Number(body.leaderSeatLimit)
+              : undefined,
+          hrSeatLimit:
+            body.hrSeatLimit !== undefined ? Number(body.hrSeatLimit) : undefined,
+          isTestCompany: Boolean(body.isTestCompany),
+          industry: typeof body.industry === 'string' ? body.industry : undefined,
+          values: typeof body.values === 'string' ? body.values : undefined,
+          philosophy:
+            typeof body.philosophy === 'string' ? body.philosophy : undefined,
+          culture: typeof body.culture === 'string' ? body.culture : undefined,
+          workRhythm:
+            typeof body.workRhythm === 'string' ? body.workRhythm : undefined,
+          expectedCompetencies: Array.isArray(body.expectedCompetencies)
+            ? body.expectedCompetencies.map((c) => String(c))
+            : undefined,
+          webLinks: Array.isArray(body.webLinks) ? body.webLinks : undefined,
+          attachments: Array.isArray(body.attachments)
+            ? body.attachments
+            : undefined,
+          now,
+        });
+      }, dbOverride);
+
+      res.status(201).json({ success: true, company });
       return;
     }
 
     if (req.method === 'PATCH') {
       verifyCsrfProtection(req);
+      if (action === 'context') {
+        const company = await withSupabaseTransaction(async (tx) => {
+          const { session } = await authenticateFromRequestTx(tx, req, now);
+          requireRole(session.actor, ['admin']);
+          const companyId = resolveScopedCompanyId(
+            session.actor,
+            requestedCompanyId
+          );
+          return updateCompanyContextTx(tx, {
+            actor: session.actor,
+            companyId,
+            name: typeof body.name === 'string' ? body.name : undefined,
+            status:
+              body.status === 'active' || body.status === 'inactive'
+                ? body.status
+                : undefined,
+            industry:
+              typeof body.industry === 'string' ? body.industry : undefined,
+            values: typeof body.values === 'string' ? body.values : undefined,
+            philosophy:
+              typeof body.philosophy === 'string' ? body.philosophy : undefined,
+            culture: typeof body.culture === 'string' ? body.culture : undefined,
+            workRhythm:
+              typeof body.workRhythm === 'string' ? body.workRhythm : undefined,
+            expectedCompetencies: Array.isArray(body.expectedCompetencies)
+              ? body.expectedCompetencies.map((c) => String(c))
+              : undefined,
+            webLinks: Array.isArray(body.webLinks) ? body.webLinks : undefined,
+            attachments: Array.isArray(body.attachments)
+              ? body.attachments
+              : undefined,
+            now,
+          });
+        }, dbOverride);
+
+        res.status(200).json({ success: true, company });
+        return;
+      }
+
       const data = await withSupabaseTransaction(async (tx) => {
         const { session } = await authenticateFromRequestTx(tx, req, now);
         requireRole(session.actor, ['admin']);
@@ -394,7 +501,7 @@ export async function handleV2Users(
   dbOverride?: DbQueryExecutor,
   now: Date = new Date()
 ): Promise<void> {
-  applySafeCorsHeaders(req, res, 'GET,PATCH,OPTIONS');
+  applySafeCorsHeaders(req, res, 'GET,POST,PUT,PATCH,OPTIONS');
   if (req.method === 'OPTIONS') {
     res.status(204).end();
     return;
@@ -402,21 +509,90 @@ export async function handleV2Users(
 
   try {
     const body = parseJsonBody(req.body);
+    const action = getQueryParam(req, 'action');
 
     if (req.method === 'GET') {
       const requestedCompanyId = getQueryParam(req, 'companyId');
+      const includeDetails = getQueryParam(req, 'view') === 'directory';
       const users = await withSupabaseTransaction(async (tx) => {
         const { session } = await authenticateFromRequestTx(tx, req, now);
-        return listUsersForActorTx(tx, session.actor, requestedCompanyId);
+        return listUsersForActorTx(tx, session.actor, requestedCompanyId, {
+          includeDetails,
+        });
       }, dbOverride);
 
       res.status(200).json({ success: true, users });
       return;
     }
 
+    if (
+      (req.method === 'POST' || req.method === 'PATCH') &&
+      action === 'complete-profile'
+    ) {
+      verifyCsrfProtection(req);
+      const updatedUser = await withSupabaseTransaction(async (tx) => {
+        const { session } = await authenticateFromRequestTx(tx, req, now);
+        return updateUserProfileTx(tx, {
+          actor: session.actor,
+          targetUserId: session.actor.userId,
+          markProfileCompleted: true,
+          updates: {
+            name: body.name,
+            position: body.position,
+            area: body.area,
+            directReports: body.directReports ?? body.personasACargo,
+            avatarUrl: body.avatarUrl,
+            birthDate: body.birthDate ?? body.fechaNacimiento,
+            whatsapp: body.whatsapp,
+          },
+          now,
+        });
+      }, dbOverride);
+
+      res.status(200).json({ success: true, user: updatedUser });
+      return;
+    }
+
+    if (
+      req.method === 'PUT' ||
+      (req.method === 'PATCH' && action === 'update-profile')
+    ) {
+      verifyCsrfProtection(req);
+      const updatedUser = await withSupabaseTransaction(async (tx) => {
+        const { session } = await authenticateFromRequestTx(tx, req, now);
+        const targetUserId =
+          getQueryParam(req, 'id') ??
+          (typeof body.userId === 'string' && body.userId.trim()
+            ? body.userId.trim()
+            : session.actor.userId);
+        return updateUserProfileTx(tx, {
+          actor: session.actor,
+          targetUserId,
+          markProfileCompleted: Boolean(
+            body.isProfileCompleted ?? body.isProfileComplete
+          ),
+          updates: {
+            name: body.name,
+            position: body.position,
+            area: body.area,
+            directReports: body.directReports ?? body.personasACargo,
+            avatarUrl: body.avatarUrl,
+            birthDate: body.birthDate ?? body.fechaNacimiento,
+            whatsapp: body.whatsapp,
+            status: body.status,
+            role: body.role,
+            companyId: body.companyId,
+          },
+          now,
+        });
+      }, dbOverride);
+
+      res.status(200).json({ success: true, user: updatedUser });
+      return;
+    }
+
     if (req.method === 'PATCH') {
       verifyCsrfProtection(req);
-      const action = getQueryParam(req, 'action');
       if (action !== 'deactivate') {
         res.status(400).json({ success: false, error: 'INVALID_ACTION' });
         return;
@@ -536,6 +712,8 @@ export async function handleV2Invitations(
       res.status(201).json({
         success: true,
         invitation: created.invitation,
+        invitationToken: created.invitationToken,
+        invitationPath: `/?inviteToken=${encodeURIComponent(created.invitationToken)}`,
       });
       return;
     }
