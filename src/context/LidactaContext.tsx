@@ -13,6 +13,8 @@ import {
   RecommendedResourceItem,
   SystemAlertItem,
   LeadershipSkillEntry,
+  CompanySeatUsageReportDto,
+  InvitationItem,
 } from '../types/lidacta';
 import {
   INITIAL_COMPANIES,
@@ -25,8 +27,19 @@ import {
   INTERNAL_LIBRARY_CATALOG,
   EXTERNAL_SOURCES_CATALOG,
 } from '../data/mockData';
-import { userService, UserServiceResponse } from '../services/userService';
+import { clearLocalUsersCache, userService, UserServiceResponse } from '../services/userService';
+import { v2AdminService } from '../services/v2AdminService';
 import { emailService } from '../services/emailService';
+import {
+  authService,
+  clearClientSessionStorage,
+  createAuthConcurrencyController,
+  normalizeV2AuthUserToProfile,
+  readCsrfCookie,
+  resolveAuthoritativeCurrentUser,
+  scrubLegacyPasswordStorage,
+  type AuthConcurrencyController,
+} from '../services/authService';
 import { safeString, extractErrorMessage } from '../utils/safeError';
 import { isHumanResourcesRole } from '../utils/roleUtils';
 import {
@@ -1673,8 +1686,10 @@ interface LidactaContextType {
   unreadNotificationsCount: number;
   systemAlerts: SystemAlertItem[];
   triggerTherapeuticAlert: (params: {
+    leaderId?: string;
     leaderName: string;
     leaderEmail?: string;
+    companyId?: string;
     companyName?: string;
     currentStage?: number;
     caseSummary: string;
@@ -1712,10 +1727,14 @@ interface LidactaContextType {
 
   // Authentication & Onboarding
   isAuthenticated: boolean;
+  isCheckingSession: boolean;
   isProfileComplete: boolean;
   forceCompleteProfile: (userId?: string) => void;
-  login: (email: string, password?: string, is1ClickRemembered?: boolean) => { success: boolean; message?: string };
-  logout: () => void;
+  login: (
+    email: string,
+    password: string
+  ) => Promise<{ success: boolean; cancelled?: boolean; message?: string; code?: string }>;
+  logout: () => Promise<void>;
   completeUserProfile: (data: {
     name?: string;
     companyName: string;
@@ -1740,22 +1759,6 @@ interface LidactaContextType {
     updates: Partial<UserProfile>
   ) => Promise<{ success: boolean; message?: string }>;
   sessionUser: UserProfile | null;
-  registerOrSetPassword: (
-    email: string,
-    password: string,
-    name?: string,
-    role?: UserRole,
-    position?: string,
-    companyId?: string,
-    customCompanyName?: string,
-  ) => Promise<{
-    success: boolean;
-    message?: string;
-    user?: UserProfile;
-    emailSent?: boolean;
-    emailId?: string;
-    emailError?: string;
-  }>;
   
   // Actions
   switchUser: (userId: string) => void;
@@ -1802,20 +1805,68 @@ interface LidactaContextType {
   markActionCompleted: () => void;
   respondStage6ExecutionCheck: (executed: boolean) => Promise<void>;
   saveLearnings: (learnings: NonNullable<MentorshipSession['learnings']>) => void;
-  updateCompanyContext: (companyId: string, updated: Partial<CompanyContext>) => void;
+  updateCompanyContext: (
+    companyId: string,
+    updated: Partial<CompanyContext>
+  ) => Promise<{ success: boolean; message?: string }>;
   addCompany: (newCompany: Omit<CompanyContext, 'id' | 'updatedAt'>) => CompanyContext;
+  createCompanyV2: (
+    newCompany: Omit<CompanyContext, 'id' | 'updatedAt'> & {
+      id?: string;
+      leaderSeatLimit?: number;
+      hrSeatLimit?: number;
+      isTestCompany?: boolean;
+    }
+  ) => Promise<{ success: boolean; company?: CompanyContext; message?: string }>;
+  refreshCompanies: () => Promise<void>;
+  companySeatUsage: Record<string, CompanySeatUsageReportDto>;
+  invitationsByCompany: Record<string, InvitationItem[]>;
+  fetchCompanySeatUsage: (
+    companyId: string
+  ) => Promise<{ success: boolean; data?: CompanySeatUsageReportDto; message?: string }>;
+  updateCompanyQuotasV2: (
+    companyId: string,
+    leaderSeatLimit: number,
+    hrSeatLimit: number,
+    reason?: string
+  ) => Promise<{ success: boolean; message?: string }>;
+  fetchInvitationsV2: (
+    companyId: string
+  ) => Promise<{ success: boolean; invitations?: InvitationItem[]; message?: string }>;
+  createInvitationV2: (payload: {
+    companyId: string;
+    email: string;
+    role: 'leader' | 'hr';
+  }) => Promise<{
+    success: boolean;
+    invitation?: InvitationItem;
+    invitationToken?: string;
+    invitationPath?: string;
+    message?: string;
+  }>;
+  revokeInvitationV2: (
+    invitationId: string,
+    companyId: string
+  ) => Promise<{ success: boolean; message?: string }>;
   markNotificationsAsRead: () => void;
   openEmailDrawer: (notification?: NotificationItem) => void;
   closeEmailDrawer: () => void;
   requestHumanMentor: (
     reasonText: string,
     isVoiceAudio?: boolean
-  ) => Promise<{ success: boolean; message: string; notificationId: string; whatsappUrl: string }>;
+  ) => Promise<{
+    success: boolean;
+    message: string;
+    notificationId: string;
+    whatsappUrl: string;
+    realEmailSent?: boolean;
+    realEmailError?: string;
+  }>;
   updateMentorRequestStatus: (
     notificationId: string,
     status: 'pendiente' | 'contactado' | 'atendido',
     notes?: string
-  ) => void;
+  ) => Promise<{ success: boolean; message?: string }>;
 
   // Live Sync & Database Refetching (Multi-device)
   refreshUsers: () => Promise<void>;
@@ -1911,17 +1962,26 @@ export function resolveInspectorRoleTarget(params: {
   return { user: candidate };
 }
 
+export function isVerifiedAdminSession(params: {
+  isAuthenticated: boolean;
+  sessionUser: UserProfile | null;
+}): boolean {
+  return params.isAuthenticated === true && params.sessionUser?.role === 'admin';
+}
+
 export function executeSafeInspectorRoleImpersonation(params: {
   role: 'leader' | 'hr';
+  isAuthenticated: boolean;
   sessionUser: UserProfile | null;
   allUsers: UserProfile[];
   impersonateUser: (user: UserProfile) => void;
   showToast: (message: string, type?: 'success' | 'info' | 'warning' | 'error') => void;
 }): { success: boolean; message?: string } {
-  const { role, sessionUser, allUsers, impersonateUser, showToast } = params;
-  const isAdmin =
-    sessionUser?.role === 'admin' ||
-    sessionUser?.email?.toLowerCase() === 'hola@lidacta.com';
+  const { role, isAuthenticated, sessionUser, allUsers, impersonateUser, showToast } = params;
+  const isAdmin = isVerifiedAdminSession({
+    isAuthenticated,
+    sessionUser,
+  });
   if (!isAdmin) {
     const msg = 'Acceso denegado: El modo inspector requiere permisos de administración.';
     showToast(msg, 'error');
@@ -1941,6 +2001,24 @@ export function executeSafeInspectorRoleImpersonation(params: {
   return { success: true };
 }
 
+export function executeSafeSwitchUser(params: {
+  userId: string;
+  isAuthenticated: boolean;
+  sessionUser: UserProfile | null;
+  impersonateUser: (userOrId: string | UserProfile) => void;
+  showToast: (message: string, type?: 'success' | 'info' | 'warning' | 'error') => void;
+}): { success: boolean; message?: string } {
+  const { userId, isAuthenticated, sessionUser, impersonateUser, showToast } = params;
+  if (!isVerifiedAdminSession({ isAuthenticated, sessionUser })) {
+    const msg = 'Acceso denegado: Cambiar de usuario requiere permisos de administración.';
+    showToast(msg, 'error');
+    return { success: false, message: msg };
+  }
+
+  impersonateUser(userId);
+  return { success: true };
+}
+
 export const ensureAdminPasswordInUsers = (userList: UserProfile[]): UserProfile[] => {
   return userList.map((u) => {
     if (u.email?.toLowerCase() === 'hola@lidacta.com' || u.id === 'user_admin_tania' || u.role === 'admin') {
@@ -1953,34 +2031,83 @@ export const ensureAdminPasswordInUsers = (userList: UserProfile[]): UserProfile
   });
 };
 
+const stripSensitiveUserFields = (userList: UserProfile[]): UserProfile[] => {
+  return userList.map((u) => {
+    const { password: _ignoredPassword, ...safeUser } = u as UserProfile & {
+      password?: string;
+    };
+    return safeUser as UserProfile;
+  });
+};
+
+export function shouldPollNotifications(params: {
+  isAuthenticated: boolean;
+  isCheckingSession: boolean;
+  sessionUser: UserProfile | null;
+}): boolean {
+  return Boolean(
+    params.isAuthenticated &&
+      !params.isCheckingSession &&
+      params.sessionUser?.id
+  );
+}
+
+export function shouldAutoProcessStage5FollowUps(params: {
+  isAuthenticated: boolean;
+  isCheckingSession: boolean;
+  sessionUser: UserProfile | null;
+}): boolean {
+  return Boolean(
+    params.isAuthenticated &&
+      !params.isCheckingSession &&
+      params.sessionUser?.id &&
+      params.sessionUser.role === 'admin'
+  );
+}
+
+export function filterVisibleNotificationsForUi(
+  notifications: readonly NotificationItem[],
+  viewer: Pick<UserProfile, 'id' | 'role' | 'companyId'> | null | undefined
+): NotificationItem[] {
+  if (!viewer || !viewer.id) return [];
+  return (notifications || []).filter((n) => {
+    if (viewer.role === 'admin') {
+      return n.recipientRole === 'admin' || n.recipientUserId === viewer.id;
+    }
+    if (n.type === 'mentor_request' || n.recipientRole === 'admin') {
+      return false;
+    }
+    if (viewer.role === 'hr') {
+      const sameCompany = !n.companyId || n.companyId === viewer.companyId;
+      return (
+        sameCompany &&
+        (n.recipientRole === 'hr' || n.recipientUserId === viewer.id)
+      );
+    }
+    const sameCompany = !n.companyId || n.companyId === viewer.companyId;
+    return (
+      sameCompany &&
+      n.recipientRole === 'leader' &&
+      n.recipientUserId === viewer.id
+    );
+  });
+}
+
 export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  // Canonical users are loaded directly from the backend database (no localStorage override)
-  const [allUsers, setAllUsers] = useState<UserProfile[]>(() => ensureAdminPasswordInUsers(INITIAL_USERS));
+  // Canonical users are populated strictly after verified V2 authentication
+  const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
   const [isSyncingUsers, setIsSyncingUsers] = useState<boolean>(false);
   const [isDbConnected, setIsDbConnected] = useState<boolean>(true);
   const [lastDbSync, setLastDbSync] = useState<Date | null>(null);
   const [dbLatencyMs, setDbLatencyMs] = useState<number>(18);
 
-  // Active Session User & ID to ensure strict isolation and avoid premature fallbacks
-  const [sessionUser, setSessionUser] = useState<UserProfile | null>(() => {
-    try {
-      const saved = sessionStorage.getItem(`${STORAGE_KEY_PREFIX}session_user`);
-      return saved ? JSON.parse(saved) : null;
-    } catch {
-      return null;
-    }
-  });
-
-  const [currentUserId, setCurrentUserId] = useState<string>(() => {
-    try {
-      const saved =
-        sessionStorage.getItem(`${STORAGE_KEY_PREFIX}current_user_id`) ||
-        localStorage.getItem(`${STORAGE_KEY_PREFIX}current_user_id`);
-      return saved || '';
-    } catch {
-      return '';
-    }
-  });
+  // Active Session User & ID: must only be populated after centralized /api/v2/auth verification
+  const [sessionUser, setSessionUser] = useState<UserProfile | null>(null);
+  const [currentUserId, setCurrentUserId] = useState<string>('');
+  const csrfTokenRef = useRef<string | null>(null);
+  const authGenerationRef = useRef<number>(0);
+  const isMountedRef = useRef<boolean>(true);
+  const authControllerRef = useRef<AuthConcurrencyController | null>(null);
 
   const sessionUserRef = useRef<UserProfile | null>(sessionUser);
   sessionUserRef.current = sessionUser;
@@ -1989,25 +2116,23 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   // Set to prevent duplicate concurrent in-flight email dispatches for Stage 7 final report
   const inFlightFinalReportEmailRef = useRef<Set<string>>(new Set());
+  const notificationsFetchInFlightRef = useRef<boolean>(false);
 
-  // Inspector Mode / Emulation State (Strictly limited to Administrator sessions)
-  const [impersonatedUser, setImpersonatedUser] = useState<UserProfile | null>(() => {
-    try {
-      const savedAdminRaw = sessionStorage.getItem(`${STORAGE_KEY_PREFIX}session_user`);
-      if (savedAdminRaw) {
-        const savedAdmin = JSON.parse(savedAdminRaw);
-        if (savedAdmin && (savedAdmin.role === 'admin' || savedAdmin.email?.toLowerCase() === 'hola@lidacta.com')) {
-          const rawImp = sessionStorage.getItem(`${STORAGE_KEY_PREFIX}impersonated_user`);
-          return rawImp ? JSON.parse(rawImp) : null;
-        }
-      }
-    } catch {}
-    return null;
-  });
+  // App starts unauthenticated until /api/v2/auth?action=session confirms a valid server session
+  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
+  const [isCheckingSession, setIsCheckingSession] = useState<boolean>(true);
+  const isAuthenticatedRef = useRef<boolean>(isAuthenticated);
+  isAuthenticatedRef.current = isAuthenticated;
+  const isCheckingSessionRef = useRef<boolean>(isCheckingSession);
+  isCheckingSessionRef.current = isCheckingSession;
+
+  // Inspector Mode / Emulation State (Strictly limited to verified Administrator sessions)
+  const [impersonatedUser, setImpersonatedUser] = useState<UserProfile | null>(null);
 
   const isImpersonating = Boolean(
-    sessionUser &&
-      (sessionUser.role === 'admin' || sessionUser.email?.toLowerCase() === 'hola@lidacta.com') &&
+    isAuthenticated &&
+      sessionUser &&
+      sessionUser.role === 'admin' &&
       impersonatedUser
   );
 
@@ -2041,6 +2166,14 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
   };
 
   const refreshUsers = async () => {
+    if (
+      !isAuthenticatedRef.current ||
+      isCheckingSessionRef.current ||
+      !sessionUserRef.current?.id
+    ) {
+      return;
+    }
+
     try {
       setIsSyncingUsers(true);
       const startT = performance.now();
@@ -2048,9 +2181,9 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const latency = Math.round(performance.now() - startT);
       setDbLatencyMs(latency > 0 ? latency : 12);
 
-      if (res.success && Array.isArray(res.users) && res.users.length > 0) {
+      if (res.success && Array.isArray(res.users)) {
         setAllUsers((prevUsers) => {
-          const serverUsers = ensureAdminPasswordInUsers(res.users);
+          const serverUsers = stripSensitiveUserFields(res.users);
           const activeId = currentUserIdRef.current || sessionUserRef.current?.id;
           if (activeId) {
             const activeUser = prevUsers.find((u) => u.id === activeId) || sessionUserRef.current;
@@ -2068,35 +2201,50 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setIsDbConnected(true);
         setLastDbSync(new Date());
       } else {
+        if (res.statusCode === 401 || res.statusCode === 403) {
+          setAllUsers([]);
+        }
         setIsDbConnected(false);
       }
     } catch {
-      // Graceful local continuity
+      setIsDbConnected(false);
     } finally {
       setIsSyncingUsers(false);
     }
   };
 
-  // Continuously sync centralized users and admin profile from server (Real-Time across all devices, windows, and incognito)
+  // Continuously sync centralized users only after verified V2 authentication is settled
   useEffect(() => {
-    let isMounted = true;
     try {
       // Clear any legacy browser-isolated users from localStorage
       localStorage.removeItem(`${STORAGE_KEY_PREFIX}users`);
     } catch {}
 
+    if (!isAuthenticated || isCheckingSession || !sessionUser?.id) {
+      return;
+    }
+
+    let isMounted = true;
+
     const syncUsersFromServer = async () => {
+      if (
+        !isMounted ||
+        !isAuthenticatedRef.current ||
+        isCheckingSessionRef.current ||
+        !sessionUserRef.current?.id
+      ) {
+        return;
+      }
+
       try {
         const startT = performance.now();
         const res = await userService.getUsers();
         const latency = Math.round(performance.now() - startT);
         if (isMounted) {
           setDbLatencyMs(latency > 0 ? latency : 14);
-          if (res.success && Array.isArray(res.users) && res.users.length > 0) {
+          if (res.success && Array.isArray(res.users)) {
             setAllUsers((prevUsers) => {
-              const serverUsers = ensureAdminPasswordInUsers(res.users);
-              // CRITICAL: Protect the currently active/registering session user!
-              // If active user is not yet reflected in serverUsers list, DO NOT drop them from allUsers!
+              const serverUsers = stripSensitiveUserFields(res.users);
               const activeId = currentUserIdRef.current || sessionUserRef.current?.id;
               if (activeId) {
                 const activeUser = prevUsers.find((u) => u.id === activeId) || sessionUserRef.current;
@@ -2114,6 +2262,9 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
             setIsDbConnected(true);
             setLastDbSync(new Date());
           } else {
+            if (res.statusCode === 401 || res.statusCode === 403) {
+              setAllUsers([]);
+            }
             setIsDbConnected(false);
           }
         }
@@ -2122,107 +2273,132 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     };
 
-    // Initial fetch + continuous real-time polling every 2.5s
-    syncUsersFromServer();
+    // Initial fetch + continuous real-time polling every 2.5s (strictly authenticated)
+    void syncUsersFromServer();
+    void refreshCompanies();
     const userPollInterval = setInterval(syncUsersFromServer, 2500);
-
-    // Initial admin profile fetch
-    fetch('/api/admin/profile', { cache: 'no-store' })
-      .then((res) => res.json())
-      .then((data) => {
-        if (isMounted && data.success && data.profile) {
-          const sAdmin = data.profile;
-          setAllUsers((prevUsers) => {
-            return prevUsers.map((u) => {
-              if (u.role === 'admin' || u.id === sAdmin.id) {
-                return {
-                  ...u,
-                  name: sAdmin.name || u.name,
-                  email: sAdmin.email || u.email,
-                  whatsapp: sAdmin.whatsapp || u.whatsapp,
-                  position: sAdmin.position || u.position,
-                  companyName: sAdmin.companyName || u.companyName,
-                  area: sAdmin.area || u.area,
-                };
-              }
-              return u;
-            });
-          });
-        }
-      })
-      .catch((err) => {
-        console.warn('Could not sync admin profile from server:', err);
-      });
 
     // Immediate refetch when user switches back to this tab/window or comes online
     const handleWindowActive = () => {
       if (document.visibilityState === 'visible') {
-        syncUsersFromServer();
+        void syncUsersFromServer();
       }
     };
     window.addEventListener('focus', handleWindowActive);
     window.addEventListener('online', handleWindowActive);
     document.addEventListener('visibilitychange', handleWindowActive);
 
-    // Listen for storage events (Instant 0ms cross-tab synchronization in same browser)
-    const handleStorage = (e: StorageEvent) => {
-      if (e.key === `${STORAGE_KEY_PREFIX}users` && e.newValue) {
-        try {
-          const parsed = JSON.parse(e.newValue);
-          if (Array.isArray(parsed) && isMounted) {
-            setAllUsers(parsed);
-          }
-        } catch {}
-      }
-    };
-    window.addEventListener('storage', handleStorage);
-
     return () => {
       isMounted = false;
       clearInterval(userPollInterval);
-      window.removeEventListener('storage', handleStorage);
       window.removeEventListener('focus', handleWindowActive);
       window.removeEventListener('online', handleWindowActive);
       document.removeEventListener('visibilitychange', handleWindowActive);
     };
-  }, []);
+  }, [isAuthenticated, isCheckingSession, sessionUser?.id, sessionUser?.role]);
 
-  // Synchronize centralized notifications from server across all devices / browsers
+  // Synchronize centralized notifications only after verified V2 authentication is settled
   useEffect(() => {
+    if (
+      !shouldPollNotifications({
+        isAuthenticated,
+        isCheckingSession,
+        sessionUser,
+      })
+    ) {
+      return;
+    }
+
     let isMounted = true;
+    const activeUserId = sessionUser!.id;
+    const activeCompanyId = sessionUser!.companyId;
 
     const fetchNotifications = async () => {
+      if (
+        !isMounted ||
+        notificationsFetchInFlightRef.current ||
+        !isAuthenticatedRef.current ||
+        isCheckingSessionRef.current ||
+        sessionUserRef.current?.id !== activeUserId ||
+        sessionUserRef.current?.companyId !== activeCompanyId
+      ) {
+        return;
+      }
+
+      notificationsFetchInFlightRef.current = true;
       try {
-        const res = await fetch('/api/notifications');
+        const res = await fetch('/api/notifications', {
+          credentials: 'include',
+          cache: 'no-store',
+        });
+
+        if (
+          !isMounted ||
+          !isAuthenticatedRef.current ||
+          sessionUserRef.current?.id !== activeUserId
+        ) {
+          return;
+        }
+
+        if (res.status === 401 || res.status === 403) {
+          setNotifications([]);
+          return;
+        }
+
         const data = await res.json();
-        if (isMounted && data.success && Array.isArray(data.notifications)) {
+        if (isMounted && res.ok && data?.success && Array.isArray(data.notifications)) {
           setNotifications((prevLocal) => {
             const serverList = data.notifications as NotificationItem[];
             const serverMap = new Map(serverList.map((n) => [n.id, n]));
-            // Merge with local non-mentor notifications
             const localOnly = prevLocal.filter(
               (n) => !serverMap.has(n.id) && n.type !== 'mentor_request'
             );
             return [...serverList, ...localOnly];
           });
         }
-      } catch (err) {
+      } catch {
         // Silent fallback if network glitch
+      } finally {
+        notificationsFetchInFlightRef.current = false;
       }
     };
 
-    fetchNotifications();
+    void fetchNotifications();
     const interval = setInterval(fetchNotifications, 4000);
     return () => {
       isMounted = false;
       clearInterval(interval);
     };
-  }, []);
+  }, [isAuthenticated, isCheckingSession, sessionUser?.id, sessionUser?.companyId, sessionUser?.role]);
 
   const [companies, setCompanies] = useState<CompanyContext[]>(() => {
     const saved = localStorage.getItem(`${STORAGE_KEY_PREFIX}companies`);
     return saved ? JSON.parse(saved) : INITIAL_COMPANIES;
   });
+  const companiesRef = useRef<CompanyContext[]>(companies);
+  companiesRef.current = companies;
+
+  const [companySeatUsage, setCompanySeatUsage] = useState<
+    Record<string, CompanySeatUsageReportDto>
+  >({});
+  const [invitationsByCompany, setInvitationsByCompany] = useState<
+    Record<string, InvitationItem[]>
+  >({});
+
+  const refreshCompanies = async () => {
+    if (
+      !isAuthenticatedRef.current ||
+      isCheckingSessionRef.current ||
+      !sessionUserRef.current?.id
+    ) {
+      return;
+    }
+
+    const res = await v2AdminService.getCompanies();
+    if (res.success && res.data?.companies) {
+      setCompanies(res.data.companies);
+    }
+  };
 
   const [mentorships, setMentorships] = useState<MentorshipSession[]>(() => {
     try {
@@ -2370,10 +2546,8 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
     });
   };
 
-  const [notifications, setNotifications] = useState<NotificationItem[]>(() => {
-    const saved = localStorage.getItem(`${STORAGE_KEY_PREFIX}notifications`);
-    return saved ? JSON.parse(saved) : INITIAL_NOTIFICATIONS;
-  });
+  // Notifications start empty until verified V2 session is settled
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
 
   // Implicit & Silent Resource Tracking (Invisible for Leader)
   const [recommendedResources, setRecommendedResources] = useState<RecommendedResourceItem[]>(() => {
@@ -2617,19 +2791,128 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const openLeaderProfileModal = () => setIsLeaderProfileModalOpen(true);
   const closeLeaderProfileModal = () => setIsLeaderProfileModalOpen(false);
 
-  // App starts by default on the login screen
-  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
+  const getAuthController = (): AuthConcurrencyController => {
+    if (!authControllerRef.current) {
+      authControllerRef.current = createAuthConcurrencyController({
+        fetchSession: (options) => authService.fetchSession(options),
+        login: (email, password, options) => authService.login(email, password, options),
+        logout: (csrfToken) => authService.logout(csrfToken),
+        onAuthenticated: (payload, source) => {
+          if (!isMountedRef.current) return;
+          const normalizedUser = normalizeV2AuthUserToProfile(
+            payload.user,
+            companiesRef.current
+          );
+
+          const previousSessionUser = sessionUserRef.current;
+          if (
+            previousSessionUser &&
+            (previousSessionUser.id !== normalizedUser.id ||
+              previousSessionUser.companyId !== normalizedUser.companyId)
+          ) {
+            setNotifications([]);
+            try {
+              localStorage.removeItem(`${STORAGE_KEY_PREFIX}notifications`);
+            } catch {}
+          }
+
+          scrubLegacyPasswordStorage();
+          csrfTokenRef.current = payload.csrfToken || null;
+          setSessionUser(normalizedUser);
+          sessionUserRef.current = normalizedUser;
+          setCurrentUserId(normalizedUser.id);
+          currentUserIdRef.current = normalizedUser.id;
+          setIsAuthenticated(true);
+          setIsCheckingSession(false);
+
+          if (source === 'login') {
+            setImpersonatedUser(null);
+            try {
+              sessionStorage.setItem(`${STORAGE_KEY_PREFIX}current_user_id`, normalizedUser.id);
+              sessionStorage.removeItem(`${STORAGE_KEY_PREFIX}impersonated_user`);
+            } catch {}
+          } else if (normalizedUser.role === 'admin') {
+            try {
+              const rawImp = sessionStorage.getItem(`${STORAGE_KEY_PREFIX}impersonated_user`);
+              if (rawImp) {
+                setImpersonatedUser(JSON.parse(rawImp));
+              }
+            } catch {}
+          } else {
+            setImpersonatedUser(null);
+            try {
+              sessionStorage.removeItem(`${STORAGE_KEY_PREFIX}impersonated_user`);
+            } catch {}
+          }
+
+          if (normalizedUser.role === 'leader') {
+            const leaderMentorship =
+              mentorshipsRef.current.find(
+                (m) => m.leaderId === normalizedUser.id && !m.isTestSession && m.status !== 'completed'
+              ) ||
+              mentorshipsRef.current.find(
+                (m) => m.leaderId === normalizedUser.id && !m.isTestSession
+              );
+            if (source === 'login') {
+              setActiveMentorshipIdState(leaderMentorship ? leaderMentorship.id : null);
+            } else if (leaderMentorship) {
+              setActiveMentorshipIdState(leaderMentorship.id);
+            }
+          }
+        },
+        onUnauthenticated: () => {
+          if (!isMountedRef.current) return;
+          csrfTokenRef.current = null;
+          setSessionUser(null);
+          sessionUserRef.current = null;
+          setCurrentUserId('');
+          currentUserIdRef.current = '';
+          setImpersonatedUser(null);
+          setAllUsers([]);
+          setNotifications([]);
+          setCompanySeatUsage({});
+          setInvitationsByCompany({});
+          setIsAuthenticated(false);
+          setIsCheckingSession(false);
+          clearClientSessionStorage();
+          clearLocalUsersCache();
+          try {
+            localStorage.removeItem(`${STORAGE_KEY_PREFIX}notifications`);
+          } catch {}
+        },
+        onHydrationSettled: () => {
+          if (!isMountedRef.current) return;
+          setIsCheckingSession(false);
+        },
+      });
+    }
+    return authControllerRef.current;
+  };
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    scrubLegacyPasswordStorage();
+
+    const controller = getAuthController();
+    authGenerationRef.current = controller.getGeneration() + 1;
+    void controller.hydrate();
+
+    return () => {
+      isMountedRef.current = false;
+      controller.cancelHydration();
+    };
+  }, []);
 
   // Users are not saved to localStorage to prevent device isolation and state desynchronization
 
   useEffect(() => {
-    if (currentUserId) {
-      localStorage.setItem(`${STORAGE_KEY_PREFIX}current_user_id`, currentUserId);
+    if (isAuthenticated && currentUserId) {
       sessionStorage.setItem(`${STORAGE_KEY_PREFIX}current_user_id`, currentUserId);
     }
-  }, [currentUserId]);
+  }, [isAuthenticated, currentUserId]);
 
   useEffect(() => {
+    companiesRef.current = companies;
     localStorage.setItem(`${STORAGE_KEY_PREFIX}companies`, JSON.stringify(companies));
   }, [companies]);
 
@@ -2639,8 +2922,14 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [mentorships]);
 
   useEffect(() => {
-    localStorage.setItem(`${STORAGE_KEY_PREFIX}notifications`, JSON.stringify(notifications));
-  }, [notifications]);
+    try {
+      if (isAuthenticated && sessionUser?.id) {
+        localStorage.setItem(`${STORAGE_KEY_PREFIX}notifications`, JSON.stringify(notifications));
+      } else {
+        localStorage.removeItem(`${STORAGE_KEY_PREFIX}notifications`);
+      }
+    } catch {}
+  }, [notifications, isAuthenticated, sessionUser?.id]);
 
   useEffect(() => {
     localStorage.setItem(`${STORAGE_KEY_PREFIX}recommended_resources_v1`, JSON.stringify(recommendedResources));
@@ -2651,33 +2940,16 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [systemAlerts]);
 
   const currentUser = useMemo(() => {
-    // 0. If inspector mode is active and original user is administrator
-    if (isImpersonating && impersonatedUser) {
-      const live = allUsers.find(
-        (u) =>
-          u.id === impersonatedUser.id ||
-          (impersonatedUser.email && u.email.toLowerCase() === impersonatedUser.email.toLowerCase())
-      );
-      return live ? { ...impersonatedUser, ...live } : impersonatedUser;
-    }
-
-    // 1. If active sessionUser exists, find latest matching record in allUsers or use sessionUser
-    if (sessionUser && sessionUser.id) {
-      const live = allUsers.find(
-        (u) =>
-          u.id === sessionUser.id ||
-          (sessionUser.email && u.email.toLowerCase() === sessionUser.email.toLowerCase())
-      );
-      return live ? { ...sessionUser, ...live } : sessionUser;
-    }
-    // 2. If currentUserId set, find in allUsers
-    if (currentUserId) {
-      const found = allUsers.find((u) => u.id === currentUserId);
-      if (found) return found;
-    }
-    // 3. Fallback for unauthenticated or initial state
-    return allUsers[0] || DEFAULT_ADMIN_PROFILE;
-  }, [allUsers, currentUserId, sessionUser, isImpersonating, impersonatedUser]);
+    return resolveAuthoritativeCurrentUser({
+      isAuthenticated,
+      isImpersonating,
+      impersonatedUser,
+      sessionUser,
+      allUsers,
+      currentUserId,
+      fallbackAdmin: DEFAULT_ADMIN_PROFILE,
+    });
+  }, [isAuthenticated, allUsers, currentUserId, sessionUser, isImpersonating, impersonatedUser]);
 
   const activeMentorship =
     currentUser.id === QA_TEST_LEADER_ID
@@ -2697,14 +2969,13 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
     activeMentorship?.id && advancingCaseIds[activeMentorship.id]
   );
 
-  const unreadNotificationsCount = notifications.filter(
-    (n) => !n.read && (n.recipientRole === currentUser.role || (n.recipientUserId && n.recipientUserId === currentUser.id))
-  ).length;
+  const unreadNotificationsCount = filterVisibleNotificationsForUi(
+    notifications,
+    currentUser
+  ).filter((n) => !n.read).length;
 
   const impersonateUser = (userOrId: string | UserProfile) => {
-    const isAdmin =
-      sessionUser?.role === 'admin' ||
-      sessionUser?.email?.toLowerCase() === 'hola@lidacta.com';
+    const isAdmin = isVerifiedAdminSession({ isAuthenticated, sessionUser });
     if (!isAdmin) {
       showToast('Acceso denegado: El modo inspector requiere permisos de administración.', 'error');
       return;
@@ -2741,6 +3012,7 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const impersonateRole = (role: 'leader' | 'hr'): { success: boolean; message?: string } => {
     return executeSafeInspectorRoleImpersonation({
       role,
+      isAuthenticated,
       sessionUser,
       allUsers,
       impersonateUser,
@@ -2760,9 +3032,7 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
     stage: StageNumber,
     stage6Scenario: ActionPlanExecutionStatus = 'pending_verification'
   ): Promise<MentorshipSession | null> => {
-    const isAdmin =
-      sessionUser?.role === 'admin' ||
-      sessionUser?.email?.toLowerCase() === 'hola@lidacta.com';
+    const isAdmin = isVerifiedAdminSession({ isAuthenticated, sessionUser });
     if (!isAdmin) {
       showToast('Acceso denegado: El generador de sesiones de prueba es exclusivo para Administradora.', 'error');
       return null;
@@ -3014,9 +3284,7 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
   };
 
   const deleteTestSession = (sessionId: string) => {
-    const isAdmin =
-      sessionUser?.role === 'admin' ||
-      sessionUser?.email?.toLowerCase() === 'hola@lidacta.com';
+    const isAdmin = isVerifiedAdminSession({ isAuthenticated, sessionUser });
     if (!isAdmin) return;
 
     const target = mentorships.find((m) => m.id === sessionId);
@@ -3040,9 +3308,7 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
   };
 
   const clearAllTestSessions = (): number => {
-    const isAdmin =
-      sessionUser?.role === 'admin' ||
-      sessionUser?.email?.toLowerCase() === 'hola@lidacta.com';
+    const isAdmin = isVerifiedAdminSession({ isAuthenticated, sessionUser });
     if (!isAdmin) return 0;
 
     const testSessions = mentorships.filter((m) => m.isTestSession);
@@ -3076,18 +3342,13 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
   };
 
   const switchUser = (userId: string) => {
-    if (sessionUser && (sessionUser.role === 'admin' || sessionUser.email?.toLowerCase() === 'hola@lidacta.com')) {
-      impersonateUser(userId);
-      return;
-    }
-    setCurrentUserId(userId);
-    const targetUser = allUsers.find((u) => u.id === userId);
-    if (targetUser && targetUser.role === 'leader') {
-      const leaderMentorship =
-        mentorships.find((m) => m.leaderId === targetUser.id && !m.isTestSession && m.status !== 'completed') ||
-        mentorships.find((m) => m.leaderId === targetUser.id && !m.isTestSession);
-      setActiveMentorshipIdState(leaderMentorship ? leaderMentorship.id : null);
-    }
+    executeSafeSwitchUser({
+      userId,
+      isAuthenticated,
+      sessionUser,
+      impersonateUser,
+      showToast,
+    });
   };
 
   const createNewUser = (profile: Partial<UserProfile>): UserProfile => {
@@ -3409,8 +3670,10 @@ El Equipo de Lidacta`;
    * Envía correo transaccional vía Resend a hola@lidacta.com y registra en la Bitácora de Alertas.
    */
   const triggerTherapeuticAlert = async (params: {
+    leaderId?: string;
     leaderName: string;
     leaderEmail?: string;
+    companyId?: string;
     companyName?: string;
     currentStage?: number;
     caseSummary: string;
@@ -3445,15 +3708,19 @@ El Equipo de Lidacta`;
     });
 
     const alertId = `alert_therap_${nowMs}_${Math.random().toString(36).substring(2, 6)}`;
-    const compName = params.companyName || currentUser.companyName || 'Industrias Nexus Automotriz';
+    const resolvedCompanyId = params.companyId || currentUser?.companyId || '';
+    const compName = params.companyName || currentUser.companyName || 'Empresa';
     const leaderMail = params.leaderEmail || currentUser.email || 'lider@empresa.com';
+    const resolvedLeaderId =
+      params.leaderId ||
+      (currentUser?.role === 'leader' ? currentUser.id : undefined);
     const stageNum = params.currentStage || 1;
 
     const alertItem: SystemAlertItem = {
       id: alertId,
       timestamp: nowIso,
       leaderName: params.leaderName,
-      companyId: currentUser?.companyId || 'comp_general',
+      companyId: resolvedCompanyId || 'comp_general',
       companyName: compName,
       type: 'therapeutic_limit',
       typeName: 'Límite Terapéutico',
@@ -3472,8 +3739,10 @@ El Equipo de Lidacta`;
     // 1. Despacho real de correo transaccional a hola@lidacta.com
     try {
       await emailService.sendTherapeuticAlert({
+        leaderId: resolvedLeaderId,
         leaderName: params.leaderName,
         leaderEmail: leaderMail,
+        companyId: resolvedCompanyId || undefined,
         companyName: compName,
         currentStage: stageNum,
         stageName: `Etapa ${stageNum}`,
@@ -3823,8 +4092,10 @@ El Equipo de Lidacta`;
 
           if (isTherapeutic && !resolvedTargetSession.isTestSession && currentUser.id !== QA_TEST_LEADER_ID) {
             triggerTherapeuticAlert({
+              leaderId: resolvedTargetSession.leaderId || currentUser.id,
               leaderName: resolvedTargetSession.leaderName || currentUser.name,
               leaderEmail: currentUser.email || `${resolvedTargetSession.leaderId}@empresa.com`,
+              companyId: resolvedTargetSession.companyId || currentUser.companyId,
               companyName: resolvedTargetSession.companyName || currentUser.companyName,
               currentStage: currentStage,
               caseSummary: coachReply.therapeuticReason || `Consulta con posible naturaleza clínica/terapéutica detectada en mensaje: "${text.substring(0, 160)}"`,
@@ -3941,6 +4212,7 @@ El Equipo de Lidacta`;
     }
 
     const leaderName = leaderUser?.name || targetMentorship.leaderName || 'Líder';
+    const companyId = targetMentorship.companyId || leaderUser?.companyId;
     const companyName = targetMentorship.companyName || leaderUser?.companyName || 'Empresa';
     const challengeTitle = targetMentorship.title || 'Desafío de Liderazgo';
 
@@ -3948,9 +4220,12 @@ El Equipo de Lidacta`;
 
     try {
       const result = await emailService.sendFinalFeedbackReport({
+        leaderId: leaderUser?.id || targetMentorship.leaderId,
         leaderEmail,
         leaderName,
+        companyId,
         companyName,
+        mentorshipId: targetMentorship.id,
         challengeTitle,
         report,
       });
@@ -4153,6 +4428,21 @@ El Equipo de Lidacta`;
     sent5d: number;
     sentAdminAlert: number;
   }> => {
+    if (
+      !shouldAutoProcessStage5FollowUps({
+        isAuthenticated: isAuthenticatedRef.current,
+        isCheckingSession: isCheckingSessionRef.current,
+        sessionUser: sessionUserRef.current,
+      })
+    ) {
+      return {
+        processed: 0,
+        sent48h: 0,
+        sent5d: 0,
+        sentAdminAlert: 0,
+      };
+    }
+
     const currentTimeMs = options?.simulatedNow
       ? new Date(options.simulatedNow).getTime()
       : Date.now();
@@ -4212,10 +4502,14 @@ El Equipo de Lidacta`;
         if ((elapsedHours >= 48 || options?.force) && !alreadySent48h) {
           try {
             await emailService.sendStage5FollowUp48h({
+              leaderId: leaderUser?.id || session.leaderId,
               leaderEmail,
               leaderName: session.leaderName,
+              companyId: session.companyId || leaderUser?.companyId,
               companyName: session.companyName,
+              mentorshipId: session.id,
               challengeTitle: session.title,
+              stage5EnteredAt: stage5TimeStr,
               actionPlan: session.actionPlan,
             });
             sent48hCount++;
@@ -4255,10 +4549,14 @@ El Equipo de Lidacta`;
         if ((elapsedDays >= 5 || options?.force) && !alreadySent5d) {
           try {
             await emailService.sendStage5FollowUp5d({
+              leaderId: leaderUser?.id || session.leaderId,
               leaderEmail,
               leaderName: session.leaderName,
+              companyId: session.companyId || leaderUser?.companyId,
               companyName: session.companyName,
+              mentorshipId: session.id,
               challengeTitle: session.title,
+              stage5EnteredAt: stage5TimeStr,
               actionPlan: session.actionPlan,
             });
             sent5dCount++;
@@ -4315,15 +4613,19 @@ El Equipo de Lidacta`;
             })}, ${lastActiveDate.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })} hrs`;
 
             await emailService.sendStage5InactivityAlertToAdmin({
+              leaderId: leaderUser?.id || session.leaderId,
               leaderEmail,
               leaderName: session.leaderName,
+              companyId: session.companyId || leaderUser?.companyId,
               companyName: session.companyName,
+              mentorshipId: session.id,
               challengeTitle: session.title,
               leaderPosition,
               leaderArea,
               leaderWhatsapp,
               lastActiveAt: session.lastActiveAt,
               lastActiveFormatted,
+              stage5EnteredAt: stage5TimeStr,
               actionPlan: session.actionPlan,
             });
             sentAdminAlertCount++;
@@ -4407,6 +4709,16 @@ El Equipo de Lidacta`;
   };
 
   const triggerStage5FollowUpCheck = async () => {
+    if (
+      !shouldAutoProcessStage5FollowUps({
+        isAuthenticated: isAuthenticatedRef.current,
+        isCheckingSession: isCheckingSessionRef.current,
+        sessionUser: sessionUserRef.current,
+      })
+    ) {
+      showToast('Solo el administrador autenticado puede ejecutar el monitoreo de Etapa 5.', 'error');
+      return;
+    }
     const res = await checkAndProcessStage5FollowUps();
     if (res.sentAdminAlert > 0 || res.sent48h > 0 || res.sent5d > 0) {
       showToast(
@@ -4418,13 +4730,22 @@ El Equipo de Lidacta`;
     }
   };
 
-  // Verificación periódica al montar la aplicación
+  // Verificación periódica automática: únicamente tras sesión V2 verificada de Administrador
   useEffect(() => {
+    if (
+      !shouldAutoProcessStage5FollowUps({
+        isAuthenticated,
+        isCheckingSession,
+        sessionUser,
+      })
+    ) {
+      return;
+    }
     const timer = setTimeout(() => {
       checkAndProcessStage5FollowUps().catch(() => {});
     }, 2000);
     return () => clearTimeout(timer);
-  }, []);
+  }, [isAuthenticated, isCheckingSession, sessionUser?.id, sessionUser?.role]);
 
   const markActionCompleted = () => {
     if (!activeMentorship || !activeMentorship.actionPlan) return;
@@ -4647,7 +4968,10 @@ El Equipo de Lidacta`;
     );
   };
 
-  const updateCompanyContext = (companyId: string, updated: Partial<CompanyContext>) => {
+  const updateCompanyContext = async (
+    companyId: string,
+    updated: Partial<CompanyContext>
+  ): Promise<{ success: boolean; message?: string }> => {
     setCompanies((prev) =>
       prev.map((c) =>
         c.id === companyId
@@ -4655,6 +4979,25 @@ El Equipo de Lidacta`;
           : c
       )
     );
+
+    if (
+      isAuthenticatedRef.current &&
+      sessionUserRef.current?.role === 'admin'
+    ) {
+      const res = await v2AdminService.updateCompanyContext(companyId, updated);
+      if (!res.success || !res.data?.company) {
+        const msg = res.message || 'No se pudo guardar el contexto empresarial en el servidor.';
+        showToast(msg, 'error');
+        void refreshCompanies();
+        return { success: false, message: msg };
+      }
+      setCompanies((prev) =>
+        prev.map((c) => (c.id === companyId ? res.data!.company : c))
+      );
+      return { success: true };
+    }
+
+    return { success: true };
   };
 
   const addCompany = (newComp: Omit<CompanyContext, 'id' | 'updatedAt'>): CompanyContext => {
@@ -4665,7 +5008,171 @@ El Equipo de Lidacta`;
       updatedAt: new Date().toISOString().split('T')[0],
     };
     setCompanies((prev) => [...prev, created]);
+    if (
+      isAuthenticatedRef.current &&
+      sessionUserRef.current?.role === 'admin'
+    ) {
+      void v2AdminService
+        .createCompany({ ...newComp, id })
+        .then((res) => {
+          if (res.success && res.data?.company) {
+            setCompanies((prev) =>
+              prev.map((c) => (c.id === id ? res.data!.company : c))
+            );
+          } else if (res.message) {
+            showToast(res.message, 'error');
+            void refreshCompanies();
+          }
+        });
+    }
     return created;
+  };
+
+  const createCompanyV2 = async (
+    newComp: Omit<CompanyContext, 'id' | 'updatedAt'> & {
+      id?: string;
+      leaderSeatLimit?: number;
+      hrSeatLimit?: number;
+      isTestCompany?: boolean;
+    }
+  ): Promise<{ success: boolean; company?: CompanyContext; message?: string }> => {
+    const res = await v2AdminService.createCompany(newComp);
+    if (!res.success || !res.data?.company) {
+      const msg = res.message || 'No se pudo registrar la empresa en la Base de Datos Central.';
+      showToast(msg, 'error');
+      return { success: false, message: msg };
+    }
+
+    const created = res.data.company;
+    setCompanies((prev) => [...prev.filter((c) => c.id !== created.id), created]);
+    showToast(`Empresa "${created.name}" creada en la Base de Datos Central`, 'success');
+    return { success: true, company: created };
+  };
+
+  const fetchCompanySeatUsage = async (
+    companyId: string
+  ): Promise<{ success: boolean; data?: CompanySeatUsageReportDto; message?: string }> => {
+    if (!companyId) {
+      return { success: false, message: 'Empresa requerida.' };
+    }
+    const res = await v2AdminService.getCompanySeatUsage(companyId);
+    if (!res.success || !res.data) {
+      return { success: false, message: res.message };
+    }
+    setCompanySeatUsage((prev) => ({
+      ...prev,
+      [companyId]: res.data!,
+    }));
+    return { success: true, data: res.data };
+  };
+
+  const updateCompanyQuotasV2 = async (
+    companyId: string,
+    leaderSeatLimit: number,
+    hrSeatLimit: number,
+    reason?: string
+  ): Promise<{ success: boolean; message?: string }> => {
+    const res = await v2AdminService.updateCompanyQuotas({
+      companyId,
+      leaderSeatLimit,
+      hrSeatLimit,
+      reason,
+    });
+    if (!res.success || !res.data) {
+      const msg = res.message || 'No se pudieron actualizar los cupos.';
+      showToast(msg, 'error');
+      return { success: false, message: msg };
+    }
+    setCompanySeatUsage((prev) => ({
+      ...prev,
+      [companyId]: res.data!,
+    }));
+    setCompanies((prev) =>
+      prev.map((c) =>
+        c.id === companyId
+          ? {
+              ...c,
+              leaderSeatLimit: res.data!.company.leaderSeatLimit,
+              hrSeatLimit: res.data!.company.hrSeatLimit,
+            }
+          : c
+      )
+    );
+    showToast('Cupos actualizados en la Base de Datos Central', 'success');
+    return { success: true };
+  };
+
+  const fetchInvitationsV2 = async (
+    companyId: string
+  ): Promise<{ success: boolean; invitations?: InvitationItem[]; message?: string }> => {
+    if (!companyId) {
+      return { success: false, message: 'Empresa requerida.' };
+    }
+    const res = await v2AdminService.getInvitations(companyId);
+    if (!res.success || !res.data) {
+      return { success: false, message: res.message };
+    }
+    setInvitationsByCompany((prev) => ({
+      ...prev,
+      [companyId]: res.data!.invitations,
+    }));
+    return { success: true, invitations: res.data.invitations };
+  };
+
+  const createInvitationV2 = async (payload: {
+    companyId: string;
+    email: string;
+    role: 'leader' | 'hr';
+  }): Promise<{
+    success: boolean;
+    invitation?: InvitationItem;
+    invitationToken?: string;
+    invitationPath?: string;
+    message?: string;
+  }> => {
+    const res = await v2AdminService.createInvitation(payload);
+    if (!res.success || !res.data?.invitation) {
+      const msg = res.message || 'No se pudo generar la invitación.';
+      showToast(msg, 'error');
+      return { success: false, message: msg };
+    }
+    const { invitation, invitationToken, invitationPath } = res.data;
+    setInvitationsByCompany((prev) => ({
+      ...prev,
+      [payload.companyId]: [
+        invitation,
+        ...(prev[payload.companyId] || []).filter((i) => i.id !== invitation.id),
+      ],
+    }));
+    void fetchCompanySeatUsage(payload.companyId);
+    showToast(`Invitación generada para ${invitation.email}`, 'success');
+    return {
+      success: true,
+      invitation,
+      invitationToken,
+      invitationPath,
+    };
+  };
+
+  const revokeInvitationV2 = async (
+    invitationId: string,
+    companyId: string
+  ): Promise<{ success: boolean; message?: string }> => {
+    const res = await v2AdminService.revokeInvitation(invitationId);
+    if (!res.success || !res.data?.invitation) {
+      const msg = res.message || 'No se pudo revocar la invitación.';
+      showToast(msg, 'error');
+      return { success: false, message: msg };
+    }
+    setInvitationsByCompany((prev) => ({
+      ...prev,
+      [companyId]: (prev[companyId] || []).map((i) =>
+        i.id === invitationId ? res.data!.invitation : i
+      ),
+    }));
+    void fetchCompanySeatUsage(companyId);
+    showToast('Invitación revocada y cupo liberado', 'success');
+    return { success: true };
   };
 
   const markNotificationsAsRead = () => {
@@ -4688,7 +5195,14 @@ El Equipo de Lidacta`;
   const requestHumanMentor = async (
     reasonText: string,
     isVoiceAudio: boolean = false
-  ): Promise<{ success: boolean; message: string; notificationId: string; whatsappUrl: string }> => {
+  ): Promise<{
+    success: boolean;
+    message: string;
+    notificationId: string;
+    whatsappUrl: string;
+    realEmailSent?: boolean;
+    realEmailError?: string;
+  }> => {
     const adminUser = allUsers.find((u) => u.role === 'admin') || {
       id: 'user_admin_tania',
       name: 'Tania Padierna',
@@ -4697,7 +5211,6 @@ El Equipo de Lidacta`;
     };
     const currentStageNum = (activeMentorship?.currentStage || 1) as StageNumber;
     const currentCaseTitle = activeMentorship?.title || 'Acompañamiento en Lidacta';
-    const notifId = `notif_${Date.now()}_mentor_req`;
 
     const stageNames: Record<number, string> = {
       1: 'Detectar qué sucede',
@@ -4709,258 +5222,230 @@ El Equipo de Lidacta`;
       7: 'Cierre y retroalimentación',
     };
 
-    const cleanAdminPhone = (adminUser.whatsapp || '+52 55 1234 5678').replace(/[^0-9]/g, '');
-    let serverWhatsappUrl = `https://wa.me/${cleanAdminPhone}?text=${encodeURIComponent(
-      `🚨 *LIDACTA: Solicitud de Asesoría 1:1*\n*Líder:* ${currentUser.name}\n*Empresa:* ${currentUser.companyName}\n*Etapa:* ${currentStageNum} (${stageNames[currentStageNum]})\n*Motivo:* ${reasonText}`
-    )}`;
-
     if (activeMentorship?.isTestSession || currentUser.id === QA_TEST_LEADER_ID) {
-      const leaderNoteMsg = {
-        id: `msg_${Date.now()}_lead_req_qa`,
-        caseId: activeMentorship?.id,
-        mentorshipId: activeMentorship?.id,
-        sender: 'leader' as const,
-        text: `[Solicitud QA simulada de Asesoría 1:1]\nMotivo: "${reasonText}"`,
-        timestamp: new Date().toISOString(),
-        stage: currentStageNum,
-      };
-      const lidactaConfirmMsg = {
-        id: `msg_${Date.now()}_lid_confirm_qa`,
-        caseId: activeMentorship?.id,
-        mentorshipId: activeMentorship?.id,
-        sender: 'lidacta' as const,
-        text: `(Modo QA) Confirmación visual de solicitud de Asesoría 1:1 en Etapa ${currentStageNum}. No se enviaron correos ni notificaciones reales.`,
-        timestamp: new Date().toISOString(),
-        stage: currentStageNum,
-      };
-      if (activeMentorship) {
-        setMentorships((prev) =>
-          prev.map((m) =>
-            m.id === activeMentorship.id
-              ? { ...m, messages: [...m.messages, leaderNoteMsg, lidactaConfirmMsg], lastActiveAt: new Date().toISOString() }
-              : m
-          )
-        );
-      }
+      const qaBlockedMsg = 'La solicitud de Asesoría 1:1 no está disponible en sesiones de prueba.';
+      showToast(qaBlockedMsg, 'warning');
       return {
-        success: true,
-        message: 'Solicitud simulada en modo QA (sin envíos reales).',
-        notificationId: notifId,
-        whatsappUrl: serverWhatsappUrl,
+        success: false,
+        message: qaBlockedMsg,
+        notificationId: '',
+        whatsappUrl: '',
+        realEmailSent: false,
       };
     }
 
-    let simulatedEmailObj = {
-      to: adminUser.email || 'hola@lidacta.com',
-      subject: `🚨 [URGENTE] Solicitud de Asesoría 1:1: ${currentUser.name} (${currentUser.companyName} · Etapa ${currentStageNum})`,
-      bodyText: `Estimada ${adminUser.name || 'Tania Padierna'},\n\nEl líder ${currentUser.name} (${currentUser.position || 'Líder'}) de la empresa "${currentUser.companyName}" ha solicitado una sesión directa de Asesoría 1:1 en Lidacta.\n\n• Reto actual: ${currentCaseTitle}\n• Etapa en curso: Etapa ${currentStageNum} (${stageNames[currentStageNum]})\n• Formato: ${isVoiceAudio ? 'Nota de voz dictada / grabada' : 'Texto escrito'}\n\nMotivo expresado por el líder:\n"${reasonText}"\n\nDatos de contacto directo:\n• Email: ${currentUser.email}\n• WhatsApp: ${currentUser.whatsapp || 'No registrado'}\n• Fecha y hora: ${new Date().toLocaleString('es-MX')}\n\nAtentamente,\nSistema de Notificaciones Lidacta`,
-    };
+    const verifiedSessionUser = sessionUserRef.current;
+    if (
+      !isAuthenticatedRef.current ||
+      !verifiedSessionUser?.id ||
+      verifiedSessionUser.role !== 'leader' ||
+      isImpersonating
+    ) {
+      const authErrMsg = isImpersonating
+        ? 'Las solicitudes de Asesoría 1:1 están deshabilitadas en Modo Inspector.'
+        : 'Solo líderes con sesión autenticada pueden solicitar Asesoría 1:1.';
+      showToast(authErrMsg, 'error');
+      return {
+        success: false,
+        message: authErrMsg,
+        notificationId: '',
+        whatsappUrl: '',
+        realEmailSent: false,
+      };
+    }
+
+    const csrfToken = csrfTokenRef.current || readCsrfCookie();
 
     try {
       const resp = await fetch('/api/mentor/request', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
+        },
         body: JSON.stringify({
-          leaderId: currentUser.id,
+          leaderId: verifiedSessionUser.id,
           leaderName: currentUser.name,
-          leaderEmail: currentUser.email,
+          leaderEmail: verifiedSessionUser.email,
           leaderWhatsapp: currentUser.whatsapp || '',
           leaderPosition: currentUser.position,
+          companyId: verifiedSessionUser.companyId,
           companyName: currentUser.companyName,
           currentStage: currentStageNum,
           caseTitle: currentCaseTitle,
           reasonText,
           isVoiceAudio,
-          adminEmail: adminUser.email || 'hola@lidacta.com',
-          adminWhatsapp: adminUser.whatsapp || '+52 55 1234 5678',
         }),
       });
-      const data = await resp.json();
-      if (data.success) {
-        if (data.whatsappUrl) serverWhatsappUrl = data.whatsappUrl;
-        if (data.simulatedEmail) simulatedEmailObj = data.simulatedEmail;
-        if (data.notification) {
-          setNotifications((prev) => [
-            data.notification,
-            ...prev.filter((n) => n.id !== data.notification.id),
-          ]);
-        }
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data?.success) {
+        const errMsg =
+          data?.message ||
+          data?.error ||
+          'No se pudo enviar la solicitud de Asesoría 1:1.';
+        showToast(errMsg, 'error');
+        return {
+          success: false,
+          message: errMsg,
+          notificationId: '',
+          whatsappUrl: '',
+          realEmailSent: false,
+        };
       }
-    } catch (e) {
-      console.warn('Backend call failed, using local simulated notification:', e);
-      const fallbackNotification: NotificationItem = {
-        id: notifId,
-        recipientRole: 'admin',
-        recipientUserId: adminUser.id || 'user_admin_tania',
-        companyId: currentUser.companyId,
-        title: `🚨 Solicitud de Asesoría 1:1: ${currentUser.name} (Etapa ${currentStageNum})`,
-        message: `${currentUser.name} (${currentUser.companyName}) ha solicitado hablar con ${adminUser.name || 'Tania Padierna'} para el caso "${currentCaseTitle}". Motivo: "${reasonText}"`,
-        type: 'mentor_request',
-        timestamp: new Date().toISOString(),
-        read: false,
-        emailSimulated: simulatedEmailObj,
-        mentorRequestDetails: {
-          leaderId: currentUser.id,
-          leaderName: currentUser.name,
-          leaderEmail: currentUser.email,
-          leaderWhatsapp: currentUser.whatsapp || '',
-          leaderPosition: currentUser.position,
-          companyName: currentUser.companyName,
-          currentStage: currentStageNum,
-          stageName: stageNames[currentStageNum] || `Etapa ${currentStageNum}`,
-          caseTitle: currentCaseTitle,
-          reasonText,
-          isVoiceAudio,
-          status: 'pendiente',
-          whatsappSent: true,
-          emailSent: true,
-        },
+
+      const returnedId = String(data.requestId || data.notification?.id || '');
+      const realEmailSent = Boolean(data.realEmailSent);
+      const realEmailError =
+        typeof data.realEmailError === 'string' && data.realEmailError.trim()
+          ? data.realEmailError.trim()
+          : undefined;
+      const serverWhatsappUrl =
+        typeof data.whatsappUrl === 'string' && data.whatsappUrl
+          ? data.whatsappUrl
+          : `https://wa.me/${(adminUser.whatsapp || '+52 55 1234 5678').replace(/[^0-9]/g, '')}?text=${encodeURIComponent(
+              `🚨 *LIDACTA: Solicitud de Asesoría 1:1*\n*Líder:* ${currentUser.name}\n*Empresa:* ${currentUser.companyName}\n*Etapa:* ${currentStageNum} (${stageNames[currentStageNum]})\n*Motivo:* ${reasonText}`
+            )}`;
+
+      if (activeMentorship) {
+        const leaderNoteMsg = {
+          id: `msg_${Date.now()}_lead_req`,
+          caseId: activeMentorship.id,
+          mentorshipId: activeMentorship.id,
+          sender: 'leader' as const,
+          text: `[Solicitud de Asesoría 1:1 enviada a ${adminUser.name || 'Tania Padierna'}]\nMotivo: "${reasonText}"`,
+          timestamp: new Date().toISOString(),
+          stage: currentStageNum,
+        };
+
+        const emailDeliveryNote = realEmailSent
+          ? `Se notificó por correo electrónico (${adminUser.email || 'hola@lidacta.com'}) y quedó registrada en el Panel de Mentoría`
+          : `Tu solicitud quedó registrada en el Panel de Mentoría (el envío automático por correo no estuvo disponible en este momento)`;
+
+        const lidactaConfirmMsg = {
+          id: `msg_${Date.now()}_lid_confirm`,
+          caseId: activeMentorship.id,
+          mentorshipId: activeMentorship.id,
+          sender: 'lidacta' as const,
+          text: `He recibido tu solicitud para una Asesoría 1:1, ${currentUser.name}. ${emailDeliveryNote} para ${adminUser.name || 'Tania Padierna'} (Dirección de Mentoría) con tu contexto de la Etapa ${currentStageNum}. Nos pondremos en contacto contigo a la brevedad. Tu conversación sigue siendo 100% confidencial.`,
+          timestamp: new Date().toISOString(),
+          stage: currentStageNum,
+        };
+
+        setMentorships((prev) =>
+          prev.map((m) =>
+            m.id === activeMentorship.id
+              ? {
+                  ...m,
+                  messages: [...m.messages, leaderNoteMsg, lidactaConfirmMsg],
+                  lastActiveAt: new Date().toISOString(),
+                }
+              : m
+          )
+        );
+      }
+
+      return {
+        success: true,
+        message: data.message || 'Solicitud registrada exitosamente.',
+        notificationId: returnedId,
+        whatsappUrl: serverWhatsappUrl,
+        realEmailSent,
+        realEmailError,
       };
-      setNotifications((prev) => [fallbackNotification, ...prev]);
+    } catch {
+      const networkErr =
+        'No se pudo registrar la solicitud de Asesoría 1:1 en el servidor. Intenta nuevamente.';
+      showToast(networkErr, 'error');
+      return {
+        success: false,
+        message: networkErr,
+        notificationId: '',
+        whatsappUrl: '',
+        realEmailSent: false,
+      };
     }
-
-    // Also inject confirmation in the active session so the leader sees reassurance in chat
-    if (activeMentorship) {
-      const leaderNoteMsg = {
-        id: `msg_${Date.now()}_lead_req`,
-        caseId: activeMentorship.id,
-        mentorshipId: activeMentorship.id,
-        sender: 'leader' as const,
-        text: `[Solicitud de Asesoría 1:1 enviada a ${adminUser.name || 'Tania Padierna'}]\nMotivo: "${reasonText}"`,
-        timestamp: new Date().toISOString(),
-        stage: currentStageNum,
-      };
-
-      const lidactaConfirmMsg = {
-        id: `msg_${Date.now()}_lid_confirm`,
-        caseId: activeMentorship.id,
-        mentorshipId: activeMentorship.id,
-        sender: 'lidacta' as const,
-        text: `He recibido tu solicitud para una Asesoría 1:1, ${currentUser.name}. Se ha notificado inmediatamente a ${adminUser.name || 'Tania Padierna'} (Dirección de Mentoría) por correo electrónico (${adminUser.email || 'hola@lidacta.com'}) y WhatsApp (${adminUser.whatsapp || '+52 55 1234 5678'}) con tu contexto de la Etapa ${currentStageNum}. Nos pondremos en contacto contigo a la brevedad. Tu conversación sigue siendo 100% confidencial.`,
-        timestamp: new Date().toISOString(),
-        stage: currentStageNum,
-      };
-
-      setMentorships((prev) =>
-        prev.map((m) =>
-          m.id === activeMentorship.id
-            ? {
-                ...m,
-                messages: [...m.messages, leaderNoteMsg, lidactaConfirmMsg],
-                lastActiveAt: new Date().toISOString(),
-              }
-            : m
-        )
-      );
-    }
-
-    return {
-      success: true,
-      message: 'Solicitud enviada y notificada exitosamente.',
-      notificationId: notifId,
-      whatsappUrl: serverWhatsappUrl,
-    };
   };
 
-  const updateMentorRequestStatus = (
+  const updateMentorRequestStatus = async (
     notificationId: string,
     status: 'pendiente' | 'contactado' | 'atendido',
     notes?: string
-  ) => {
-    setNotifications((prev) =>
-      prev.map((n) =>
-        n.id === notificationId && n.mentorRequestDetails
-          ? {
-              ...n,
-              mentorRequestDetails: {
-                ...n.mentorRequestDetails,
-                status,
-                adminNotes: notes !== undefined ? notes : n.mentorRequestDetails.adminNotes,
-              },
-            }
-          : n
-      )
-    );
+  ): Promise<{ success: boolean; message?: string }> => {
+    const isAdmin = isVerifiedAdminSession({
+      isAuthenticated: isAuthenticatedRef.current,
+      sessionUser: sessionUserRef.current,
+    });
+    if (!isAdmin || isImpersonating) {
+      const errMsg =
+        'Solo la administradora autenticada puede actualizar el estatus de solicitudes de mentoría.';
+      showToast(errMsg, 'error');
+      return { success: false, message: errMsg };
+    }
 
-    // Sync status change to centralized server
-    fetch('/api/notifications/status', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ notificationId, status, notes }),
-    }).catch((err) => console.warn('Could not sync status to server:', err));
+    const csrfToken = csrfTokenRef.current || readCsrfCookie();
+
+    try {
+      const res = await fetch('/api/notifications/status', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
+        },
+        body: JSON.stringify({ notificationId, status, notes }),
+      });
+
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.success) {
+        const errMsg =
+          data?.message ||
+          data?.error ||
+          'No se pudo actualizar el estatus de la notificación.';
+        showToast(errMsg, 'error');
+        return { success: false, message: errMsg };
+      }
+
+      if (Array.isArray(data.notifications)) {
+        const serverList = data.notifications as NotificationItem[];
+        setNotifications((prev) => {
+          const serverMap = new Map(serverList.map((n) => [n.id, n]));
+          const localOnly = prev.filter(
+            (n) => !serverMap.has(n.id) && n.type !== 'mentor_request'
+          );
+          return [...serverList, ...localOnly];
+        });
+      } else if (data.notification) {
+        const updatedItem = data.notification as NotificationItem;
+        setNotifications((prev) =>
+          prev.map((n) => (n.id === updatedItem.id ? updatedItem : n))
+        );
+      }
+
+      return { success: true };
+    } catch {
+      const networkErr = 'No se pudo sincronizar el cambio de estatus con el servidor.';
+      showToast(networkErr, 'error');
+      return { success: false, message: networkErr };
+    }
   };
 
-  const login = (
+  const login = async (
     email: string,
-    _password?: string,
-    is1ClickRemembered?: boolean
-  ): { success: boolean; message?: string } => {
-    const cleanEmail = email.trim().toLowerCase();
-
-    // Check if user exists in allUsers
-    let user = allUsers.find((u) => u.email.toLowerCase() === cleanEmail);
-
-    // If typing 'admin' or generic admin email or Tania's email
-    if (!user && (cleanEmail === 'admin' || cleanEmail === 'admin@lidacta.com')) {
-      user = allUsers.find((u) => u.role === 'admin') || allUsers[0];
-    }
-
-    if (!user) {
+    password: string
+  ): Promise<{ success: boolean; cancelled?: boolean; message?: string; code?: string }> => {
+    const controller = getAuthController();
+    const res = await controller.login(email, password);
+    authGenerationRef.current = controller.getGeneration();
+    if (!res.success) {
       return {
         success: false,
-        message: 'No se encontró una cuenta con este correo. Puedes crear tu acceso o registrarte en la pestaña "Crear Contraseña".',
+        cancelled: res.cancelled,
+        code: res.code,
+        message:
+          res.message ||
+          'No se pudo iniciar sesión. Verifica tus credenciales.',
       };
-    }
-
-    if (user.status === 'inactive') {
-      return {
-        success: false,
-        message: 'Esta cuenta se encuentra inactiva. Por favor, contacta a la administración de Lidacta para reactivar tu acceso.',
-      };
-    }
-
-    // Determine official password for account
-    const isTaniaAdmin =
-      user.email.toLowerCase() === 'hola@lidacta.com' ||
-      user.id === 'user_admin_tania' ||
-      user.role === 'admin';
-
-    const expectedPassword = isTaniaAdmin
-      ? (user.password || ADMIN_OFFICIAL_PASSWORD)
-      : user.password;
-
-    // Check password if expected or provided (bypassed if resuming recognized session on this device in 1-click)
-    if (!is1ClickRemembered && expectedPassword) {
-      if (_password !== undefined && _password !== null) {
-        if (_password.trim() !== expectedPassword.trim()) {
-          return {
-            success: false,
-            message: 'La contraseña ingresada no es correcta. Verifica e intenta nuevamente.',
-          };
-        }
-      }
-    }
-
-    const authenticatedUser: UserProfile = isTaniaAdmin
-      ? { ...user, password: expectedPassword }
-      : user;
-
-    setCurrentUserId(authenticatedUser.id);
-    setSessionUser(authenticatedUser);
-    setIsAuthenticated(true);
-    try {
-      sessionStorage.setItem(`${STORAGE_KEY_PREFIX}current_user_id`, authenticatedUser.id);
-      sessionStorage.setItem(`${STORAGE_KEY_PREFIX}session_user`, JSON.stringify(authenticatedUser));
-      localStorage.setItem(`${STORAGE_KEY_PREFIX}current_user_id`, authenticatedUser.id);
-      localStorage.setItem('lidacta_remembered_user', JSON.stringify(authenticatedUser));
-      localStorage.setItem(`${STORAGE_KEY_PREFIX}remembered_user`, JSON.stringify(authenticatedUser));
-    } catch {}
-
-    if (authenticatedUser.role === 'leader') {
-      const leaderMentorship =
-        mentorships.find((m) => m.leaderId === authenticatedUser.id && !m.isTestSession && m.status !== 'completed') ||
-        mentorships.find((m) => m.leaderId === authenticatedUser.id && !m.isTestSession);
-      setActiveMentorshipIdState(leaderMentorship ? leaderMentorship.id : null);
     }
 
     return { success: true };
@@ -5047,6 +5532,12 @@ El Equipo de Lidacta`;
     personasACargo?: number;
     whatsapp: string;
   }): Promise<{ success: boolean; message?: string }> => {
+    if (!isAuthenticatedRef.current || !sessionUserRef.current?.id) {
+      const authErr = 'Debes tener una sesión autenticada activa para completar tu perfil.';
+      showToast(authErr, 'error');
+      return { success: false, message: authErr };
+    }
+
     const { name, companyName, area, position, birthDate, fechaNacimiento, directReports, personasACargo, whatsapp } = data;
 
     const cleanName = String(name || currentUser.name || '').trim() || 'Usuario Lidacta';
@@ -5086,55 +5577,90 @@ El Equipo de Lidacta`;
     const parsedReports = parseInt(String(rawReports), 10);
     const cleanReports = isNaN(parsedReports) ? 0 : Math.max(0, parsedReports);
 
-    const updatedUser: UserProfile = {
-      ...currentUser,
+    // Esperar confirmación real del servidor antes de marcar como completado o actualizar estado
+    const res = await userService.completeProfile({
+      userId: currentUser.id,
+      email: currentUser.email,
       name: cleanName,
       companyName: cleanCompany,
       area: cleanArea,
       position: cleanPosition,
       birthDate: cleanBirthDate,
+      fechaNacimiento: cleanBirthDate,
       directReports: cleanReports,
+      personasACargo: cleanReports,
       whatsapp: cleanWhatsapp,
-      isProfileCompleted: true,
-      isProfileComplete: true,
-    };
+    });
 
-    // 1. Synchronously persist to local storage and update session state immediately
-    // Guarantees zero latency and instantaneous entry even if remote backend is slow
+    if (!res.success) {
+      const errorMsg = res.message || 'No se pudo guardar y completar tu perfil en el servidor.';
+      showToast(errorMsg, 'error');
+      return { success: false, message: errorMsg };
+    }
+
+    const updatedUser: UserProfile = res.user
+      ? (() => {
+          const { password: _ignoredServerPass, ...savedWithoutPassword } = res.user as UserProfile & {
+            password?: string;
+          };
+          return {
+            ...savedWithoutPassword,
+            id: currentUser.id,
+            email: currentUser.email,
+            role: currentUser.role,
+            companyId: currentUser.companyId || savedWithoutPassword.companyId,
+            accountClassification:
+              currentUser.accountClassification || savedWithoutPassword.accountClassification,
+          };
+        })()
+      : {
+          ...currentUser,
+          name: cleanName,
+          companyName: cleanCompany,
+          area: cleanArea,
+          position: cleanPosition,
+          birthDate: cleanBirthDate,
+          directReports: cleanReports,
+          whatsapp: cleanWhatsapp,
+          isProfileCompleted: true,
+          isProfileComplete: true,
+        };
+
     forceCompleteProfile(updatedUser.id);
     setSessionUser(updatedUser);
     sessionUserRef.current = updatedUser;
     setCurrentUserId(updatedUser.id);
     currentUserIdRef.current = updatedUser.id;
 
-    setAllUsers((prev) => {
-      const idx = prev.findIndex((u) => u.id === updatedUser.id || u.email.toLowerCase() === updatedUser.email.toLowerCase());
-      if (idx !== -1) {
-        const copy = [...prev];
-        copy[idx] = updatedUser;
-        return copy;
-      }
-      return [updatedUser, ...prev];
-    });
+    if (Array.isArray(res.users) && res.users.length > 0) {
+      setAllUsers(stripSensitiveUserFields(res.users));
+    } else {
+      setAllUsers((prev) => {
+        const idx = prev.findIndex((u) => u.id === updatedUser.id || u.email.toLowerCase() === updatedUser.email.toLowerCase());
+        if (idx !== -1) {
+          const copy = [...prev];
+          copy[idx] = updatedUser;
+          return copy;
+        }
+        return [updatedUser, ...prev];
+      });
+    }
 
+    const { password: _ignoredProfilePassword, ...safeUpdatedUser } = updatedUser;
     try {
-      localStorage.setItem(`lidacta_profile_completed_${updatedUser.id}`, 'true');
-      localStorage.setItem(`lidacta_profile_completed_${updatedUser.email.toLowerCase()}`, 'true');
-      sessionStorage.setItem(`lidacta_profile_completed_${updatedUser.id}`, 'true');
-      sessionStorage.setItem(`${STORAGE_KEY_PREFIX}session_user`, JSON.stringify(updatedUser));
-      sessionStorage.setItem(`${STORAGE_KEY_PREFIX}current_user_id`, updatedUser.id);
-      localStorage.setItem(`${STORAGE_KEY_PREFIX}current_user_id`, updatedUser.id);
-      localStorage.setItem(`${STORAGE_KEY_PREFIX}user_${updatedUser.id}`, JSON.stringify(updatedUser));
+      localStorage.setItem(`lidacta_profile_completed_${safeUpdatedUser.id}`, 'true');
+      localStorage.setItem(`lidacta_profile_completed_${safeUpdatedUser.email.toLowerCase()}`, 'true');
+      sessionStorage.setItem(`lidacta_profile_completed_${safeUpdatedUser.id}`, 'true');
+      sessionStorage.setItem(`${STORAGE_KEY_PREFIX}current_user_id`, safeUpdatedUser.id);
       if (
-        updatedUser.id === 'user_leader_carlos' ||
-        updatedUser.email.toLowerCase().includes('carlos.mendoza')
+        safeUpdatedUser.id === 'user_leader_carlos' ||
+        safeUpdatedUser.email.toLowerCase().includes('carlos.mendoza')
       ) {
         localStorage.setItem('carlosProfileCompleted', 'true');
         localStorage.setItem('lidacta_v2_carlosProfileCompleted', 'true');
       }
     } catch {}
 
-    // Update companies list if company name changed or new
     setCompanies((prev) => {
       const exists = prev.some(
         (c) => c.id === cleanCompanyId || c.name.toLowerCase() === cleanCompany.toLowerCase()
@@ -5162,7 +5688,6 @@ El Equipo de Lidacta`;
       return prev.map((c) => (c.id === currentUser.companyId ? { ...c, name: cleanCompany } : c));
     });
 
-    // Update mentorship session company and area if leader
     if (currentUser.role === 'leader') {
       setMentorships((prev) =>
         prev.map((m) =>
@@ -5171,41 +5696,6 @@ El Equipo de Lidacta`;
             : m
         )
       );
-    }
-
-    // 2. Perform backend persistence in background/timeout protected without blocking user
-    try {
-      const res = await Promise.race([
-        userService.completeProfile({
-          userId: currentUser.id,
-          email: currentUser.email,
-          name: currentUser.name || 'Usuario Lidacta',
-          role: currentUser.role,
-          companyId: cleanCompanyId,
-          companyName: cleanCompany,
-          area: cleanArea,
-          position: cleanPosition,
-          birthDate: cleanBirthDate,
-          fechaNacimiento: cleanBirthDate,
-          directReports: cleanReports,
-          personasACargo: cleanReports,
-          whatsapp: cleanWhatsapp,
-        }),
-        new Promise<UserServiceResponse>((_, reject) =>
-          setTimeout(() => reject(new Error('timeout')), 3000)
-        ),
-      ]);
-
-      if (res && res.success) {
-        const savedUser = res.user || updatedUser;
-        setSessionUser(savedUser);
-        sessionUserRef.current = savedUser;
-        if (Array.isArray(res.users) && res.users.length > 0) {
-          setAllUsers(res.users);
-        }
-      }
-    } catch (err) {
-      console.warn('[Lidacta] Base de datos central lenta o con latencia; perfil guardado síncronamente en almacenamiento local:', err);
     }
 
     showToast('¡Perfil completado y guardado correctamente!', 'success');
@@ -5229,7 +5719,6 @@ El Equipo de Lidacta`;
     const cleanWhatsapp = updates.whatsapp !== undefined ? updates.whatsapp.trim() : '';
 
     const payload: Partial<UserProfile> = {
-      ...updates,
       name: cleanName,
       email: cleanEmail,
       whatsapp: cleanWhatsapp,
@@ -5242,19 +5731,23 @@ El Equipo de Lidacta`;
       isProfileComplete: true,
     };
 
-    // Direct call to database via userService
     const res = await userService.updateUser(userId, payload);
     if (!res.success) {
       showToast(res.message || 'Error al guardar cambios en la base de datos central.', 'error');
       return { success: false, message: res.message };
     }
 
-    // Update UI canonical state strictly after server responds
     if (Array.isArray(res.users) && res.users.length > 0) {
-      setAllUsers(res.users);
+      setAllUsers(stripSensitiveUserFields(res.users));
     }
 
-    // Update companies if name changed
+    if (res.user && sessionUserRef.current?.id === userId) {
+      const { password: _ignoredPass, ...safeResUser } = res.user as UserProfile & {
+        password?: string;
+      };
+      setSessionUser((prev) => (prev ? { ...prev, ...safeResUser } : prev));
+    }
+
     if (updates.companyName) {
       setCompanies((prev) =>
         prev.map((c) =>
@@ -5265,7 +5758,6 @@ El Equipo de Lidacta`;
       );
     }
 
-    // Update mentorship session if leader
     setMentorships((prev) =>
       prev.map((m) =>
         m.leaderId === userId
@@ -5279,331 +5771,16 @@ El Equipo de Lidacta`;
       )
     );
 
-    // If updating admin, sync to centralized server memory & profile endpoint
-    const targetUser = (res.users || allUsers).find((u) => u.id === userId);
-    if (userId === 'user_admin_tania' || updates.role === 'admin' || targetUser?.role === 'admin') {
-      try {
-        await fetch('/api/admin/profile', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            name: cleanName,
-            email: cleanEmail,
-            whatsapp: cleanWhatsapp,
-            position: updates.position,
-            companyName: updates.companyName,
-            area: updates.area,
-          }),
-        });
-      } catch (err) {
-        console.warn('Failed to persist admin profile to server:', err);
-      }
-    }
-
     showToast('Perfil actualizado correctamente en la Base de Datos Central', 'success');
     return { success: true, message: 'Perfil actualizado correctamente en la Base de Datos Central' };
   };
 
-  const logout = () => {
-    setIsAuthenticated(false);
-    setSessionUser(null);
-    setImpersonatedUser(null);
-    setCurrentUserId('');
-    try {
-      sessionStorage.removeItem(`${STORAGE_KEY_PREFIX}current_user_id`);
-      sessionStorage.removeItem(`${STORAGE_KEY_PREFIX}session_user`);
-      sessionStorage.removeItem(`${STORAGE_KEY_PREFIX}impersonated_user`);
-      localStorage.removeItem(`${STORAGE_KEY_PREFIX}current_user_id`);
-    } catch {}
-  };
-
-  const registerOrSetPassword = async (
-    email: string,
-    password: string,
-    name?: string,
-    role?: UserRole,
-    position?: string,
-    companyId?: string,
-    customCompanyName?: string
-  ): Promise<{
-    success: boolean;
-    message?: string;
-    user?: UserProfile;
-    emailSent?: boolean;
-    emailId?: string;
-    emailError?: string;
-  }> => {
-    const cleanEmail = email.trim().toLowerCase();
-    if (!cleanEmail || !cleanEmail.includes('@')) {
-      return { success: false, message: 'Por favor, ingresa un correo electrónico corporativo válido.' };
-    }
-    if (!password || password.trim().length < 6) {
-      return { success: false, message: 'La contraseña debe tener al menos 6 caracteres.' };
-    }
-
-    // 1. Check if user already exists
-    const existingUser = allUsers.find((u) => u.email.toLowerCase() === cleanEmail);
-
-    if (existingUser) {
-      const isExistingAdmin =
-        existingUser.email.toLowerCase() === 'hola@lidacta.com' ||
-        existingUser.id === 'user_admin_tania' ||
-        existingUser.role === 'admin';
-
-      const expectedPassword = isExistingAdmin
-        ? (existingUser.password || ADMIN_OFFICIAL_PASSWORD)
-        : existingUser.password;
-
-      if (expectedPassword && expectedPassword.trim() !== password.trim()) {
-        return { success: false, message: 'La contraseña ingresada no es correcta. Verifica e intenta nuevamente.' };
-      }
-      if (existingUser.status === 'inactive') {
-        return { success: false, message: 'Esta cuenta se encuentra inactiva. Contacta al administrador.' };
-      }
-
-      if (name?.trim() || role || position?.trim()) {
-        const updates: Partial<UserProfile> = {
-          name: name?.trim() || existingUser.name,
-          role: role || existingUser.role,
-          position: position?.trim() || existingUser.position,
-        };
-        await userService.updateUser(existingUser.id, updates);
-        const updatedUser = { ...existingUser, ...updates };
-        setAllUsers((prev) => prev.map((u) => (u.id === existingUser.id ? updatedUser : u)));
-        setSessionUser(updatedUser);
-      } else {
-        setSessionUser(existingUser);
-      }
-
-      setCurrentUserId(existingUser.id);
-      setIsAuthenticated(true);
-      try {
-        sessionStorage.setItem(`${STORAGE_KEY_PREFIX}current_user_id`, existingUser.id);
-        sessionStorage.setItem(`${STORAGE_KEY_PREFIX}session_user`, JSON.stringify(existingUser));
-        localStorage.setItem(`${STORAGE_KEY_PREFIX}current_user_id`, existingUser.id);
-      } catch {}
-
-      if (existingUser.role === 'leader') {
-        const leaderMentorship =
-          mentorships.find((m) => m.leaderId === existingUser.id && !m.isTestSession && m.status !== 'completed') ||
-          mentorships.find((m) => m.leaderId === existingUser.id && !m.isTestSession);
-        setActiveMentorshipIdState(leaderMentorship ? leaderMentorship.id : null);
-      }
-
-      return { success: true, user: existingUser };
-    }
-
-    // 2. New User Registration Flow (Direct Central Database Persistence with Synchronous Local Resilience)
-    const cleanName = name?.trim();
-    if (!cleanName || cleanName.length < 2) {
-      return { success: false, message: 'Por favor ingresa tu nombre completo para el registro.' };
-    }
-
-    const assignedRole: UserRole = role || 'leader';
-
-    // Handle Company: Support predefined or custom company without silent fallback to Nexus/companies[0]
-    let targetCompId = '';
-    let targetCompName = '';
-
-    if (customCompanyName?.trim() || companyId === 'other') {
-      const cleanCustom = (customCompanyName || '').trim() || 'Mi Empresa Personalizada';
-      targetCompName = cleanCustom;
-      targetCompId = `comp_${Date.now()}`;
-
-      // Dynamically add company to state and storage
-      const newComp: CompanyContext = {
-        id: targetCompId,
-        name: cleanCustom,
-        industry: 'Sector General',
-        values: 'Compromiso y excelencia operativa',
-        philosophy: 'Liderazgo operativo en acción',
-        expectedCompetencies: ['Comunicación Asertiva', 'Gestión de Equipos'],
-        culture: 'Colaborativa y enfocada en resultados',
-        workRhythm: 'Operativo dinámico',
-        webLinks: [],
-        attachments: [],
-        updatedAt: new Date().toISOString().split('T')[0],
-      };
-      setCompanies((prev) => {
-        if (!prev.some((c) => c.name.toLowerCase() === cleanCustom.toLowerCase())) {
-          const next = [...prev, newComp];
-          try {
-            localStorage.setItem(`${STORAGE_KEY_PREFIX}companies`, JSON.stringify(next));
-          } catch {}
-          return next;
-        }
-        return prev;
-      });
-    } else {
-      const companyResolution = resolveCompanyContext({
-        companyId,
-        companies,
-      });
-      if (companyResolution.status === 'resolved' && companyResolution.company) {
-        targetCompId = companyResolution.company.id;
-        targetCompName = companyResolution.company.name;
-      } else {
-        return {
-          success: false,
-          message: 'No se pudo identificar una empresa válida para completar el registro.',
-        };
-      }
-    }
-
-    const defaultPosition =
-      position?.trim() ||
-      (assignedRole === 'admin'
-        ? 'Administradora de Plataforma'
-        : assignedRole === 'hr'
-        ? 'Gestión de Talento Humano'
-        : 'Líder Operativo');
-
-    // Create user in central database via userService with timeout protection
-    let remoteUser: UserProfile | undefined = undefined;
-    try {
-      const res = await Promise.race([
-        userService.createUser({
-          name: cleanName,
-          email: cleanEmail,
-          role: assignedRole,
-          companyId: targetCompId,
-          companyName: targetCompName,
-          position: defaultPosition,
-          area: assignedRole === 'leader' ? '' : undefined,
-          birthDate: '',
-          directReports: assignedRole === 'leader' ? undefined : 0,
-          whatsapp: '',
-          status: 'active',
-          password: password.trim(),
-          isProfileCompleted: assignedRole === 'admin',
-          isProfileComplete: assignedRole === 'admin',
-        }),
-        new Promise<UserServiceResponse>((_, reject) =>
-          setTimeout(() => reject(new Error('timeout')), 3500)
-        ),
-      ]);
-
-      if (res && !res.success) {
-        const errorMsg = extractErrorMessage(res.message || res.error, 'Error al procesar el registro en el servidor.');
-        console.error('[registerOrSetPassword] ❌ Falla en la creación de usuario:', errorMsg);
-        return {
-          success: false,
-          message: errorMsg,
-        };
-      }
-
-      if (res && res.success && res.user) {
-        remoteUser = res.user;
-      }
-    } catch (err: any) {
-      console.error('[Lidacta] Error en la petición de registro:', err);
-      return {
-        success: false,
-        message: extractErrorMessage(err, 'Error de conexión al intentar registrar tu cuenta en el servidor.'),
-      };
-    }
-
-    const createdUser: UserProfile = remoteUser ? {
-      ...remoteUser,
-      role: assignedRole,
-      companyId: targetCompId,
-      companyName: targetCompName,
-      isProfileCompleted: assignedRole === 'admin',
-      isProfileComplete: assignedRole === 'admin',
-    } : {
-      id: `user_${Date.now()}`,
-      name: cleanName,
-      email: cleanEmail,
-      role: assignedRole,
-      companyId: targetCompId,
-      companyName: targetCompName,
-      position: defaultPosition,
-      area: '',
-      birthDate: '',
-      directReports: undefined,
-      whatsapp: '',
-      isProfileCompleted: assignedRole === 'admin',
-      isProfileComplete: assignedRole === 'admin',
-      createdAt: new Date().toISOString().split('T')[0],
-      status: 'active',
-      password: password.trim(),
-    };
-
-    // Persist registered role selection strictly
-    try {
-      localStorage.setItem(`lidacta_registered_role_${createdUser.id}`, assignedRole);
-      localStorage.setItem(`lidacta_registered_role_${createdUser.email.toLowerCase()}`, assignedRole);
-      sessionStorage.setItem(`lidacta_registered_role_${createdUser.id}`, assignedRole);
-      sessionStorage.setItem(`lidacta_registered_role_${createdUser.email.toLowerCase()}`, assignedRole);
-    } catch {}
-
-    // Ensure session isolation: clear any lingering admin cache and bind session strictly to new user
-    setSessionUser(createdUser);
-    sessionUserRef.current = createdUser;
-    setCurrentUserId(createdUser.id);
-    currentUserIdRef.current = createdUser.id;
-
-    // Strictly ensure new user profile is NOT marked complete until onboarding form is submitted
-    if (assignedRole !== 'admin') {
-      try {
-        localStorage.removeItem(`lidacta_profile_completed_${createdUser.id}`);
-        localStorage.removeItem(`lidacta_profile_completed_${cleanEmail}`);
-        sessionStorage.removeItem(`lidacta_profile_completed_${createdUser.id}`);
-        sessionStorage.removeItem(`lidacta_profile_completed_${cleanEmail}`);
-      } catch {}
-      setForceCompletedUserIds((prev) => {
-        const next = { ...prev };
-        delete next[createdUser.id];
-        delete next[cleanEmail];
-        return next;
-      });
-    }
-
-    try {
-      sessionStorage.setItem(`${STORAGE_KEY_PREFIX}current_user_id`, createdUser.id);
-      sessionStorage.setItem(`${STORAGE_KEY_PREFIX}session_user`, JSON.stringify(createdUser));
-      localStorage.setItem(`${STORAGE_KEY_PREFIX}current_user_id`, createdUser.id);
-      localStorage.setItem(`${STORAGE_KEY_PREFIX}user_${createdUser.id}`, JSON.stringify(createdUser));
-    } catch {}
-
-    setAllUsers((prev) => [
-      createdUser,
-      ...prev.filter((u) => u.id !== createdUser.id && u.email.toLowerCase() !== cleanEmail),
-    ]);
-    setIsAuthenticated(true);
-
-    if (assignedRole === 'leader') {
-      setActiveMentorshipIdState(null);
-    }
-
-    // Dispatch automatic welcome notification for new auto-registered user in UI
-    const welcomeNotif: NotificationItem = {
-      id: `notif_welcome_${Date.now()}`,
-      recipientRole: assignedRole,
-      recipientUserId: createdUser.id,
-      companyId: targetCompId,
-      title: `¡Te damos la bienvenida a Lidacta, ${cleanName}!`,
-      message: `Tu cuenta ha sido creada exitosamente. Hemos enviado un correo de bienvenida a ${cleanEmail}.`,
-      type: 'registration',
-      timestamp: new Date().toISOString(),
-      read: false,
-      emailSimulated: {
-        to: cleanEmail,
-        subject: `¡Te damos la bienvenida a Lidacta, ${cleanName}!`,
-        bodyText: assignedRole === 'hr'
-          ? `Hola, ${cleanName}:\n\n¡Nos alegra darte la bienvenida a Lidacta!\n\nGracias por confiar en este espacio para impulsar el desarrollo de tus líderes.\n\nSabemos que desarrollar habilidades de liderazgo va más allá de ofrecer capacitación. También implica acompañar a las personas en los retos cotidianos que enfrentan al dirigir, gestionar y trabajar con sus equipos.\n\nLidacta busca contribuir a ese proceso, ofreciendo a tus líderes un espacio de acompañamiento para analizar situaciones reales de gestión de personas, explorar alternativas y encontrar nuevas formas de actuar.\n\nDesde tu perfil de Recursos Humanos podrás consultar indicadores de uso y progreso de tus líderes, que te permitirán dar seguimiento a su participación y conocer cómo avanzan en su experiencia dentro de la plataforma.\n\nTe invitamos a explorar Lidacta, familiarizarte con sus indicadores y descubrir cómo esta herramienta puede complementar tus iniciativas de desarrollo de liderazgo.\n\n¡Gracias por ser parte de este proyecto!\n\nLidacta\nDesarrollo de Liderazgo en Acción`
-          : `¡Hola ${cleanName}!\n\nTe damos una cálida bienvenida a Lidacta: Desarrollo de Liderazgo en Acción.\n\nTu cuenta ha sido creada exitosamente asociada a ${targetCompName}.\n\nLidacta es tu espacio seguro, confidencial y práctico en el que tendrás un mentor para acompañarte y ayudarte a resolver los retos relacionados con el manejo de personas. Podrás también encontrar herramientas y establecer acciones que fortalezcan tu autonomía como líder.\n\nRecursos Humanos únicamente recibirá indicadores agregados de uso, sin acceso a tus conversaciones privadas.\n\n¡Estamos listos para acompañarte en tu próximo reto!\n\nAtentamente,\nEl Equipo de Lidacta`,
-      },
-    };
-    setNotifications((prev) => [welcomeNotif, ...prev]);
-
-    // Correo oficial único despachado directamente por /api/register en el backend con plantilla estilizada HTML
-
-    return {
-      success: true,
-      user: createdUser,
-      message: 'Usuario registrado exitosamente',
-    };
+  const logout = async (): Promise<void> => {
+    const controller = getAuthController();
+    const activeCsrfToken = csrfTokenRef.current;
+    const logoutPromise = controller.logout(activeCsrfToken);
+    authGenerationRef.current = controller.getGeneration();
+    await logoutPromise;
   };
 
   const createUser = async (userData: {
@@ -5692,20 +5869,6 @@ El Equipo de Lidacta`;
       emailText: welcomeEmailBody,
     });
 
-    // Disparar envío garantizado de bienvenida asíncrono
-    fetch('/api/send-email', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        userId: createdUser.id,
-        email: cleanEmail,
-        name: cleanName,
-        role: userData.role,
-        companyName: targetCompanyName,
-        type: 'welcome',
-      }),
-    }).catch((err) => console.warn('[LIDACTA] Envío asíncrono desde alta admin:', err));
-
     return { success: true, message: res.message, user: createdUser };
   };
 
@@ -5740,33 +5903,30 @@ El Equipo de Lidacta`;
 
   const deleteUser = async (userId: string): Promise<{ success: boolean; message?: string }> => {
     if (userId === 'user_admin_tania') {
-      const msg = 'No se puede eliminar la cuenta principal de administración (Tania Padierna).';
+      const msg = 'No se puede desactivar la cuenta principal de administración (Tania Padierna).';
       showToast(msg, 'error');
       return { success: false, message: msg };
     }
 
-    const res = await userService.deleteUser(userId);
+    const res = await userService.deactivateUserV2(userId);
     if (!res.success) {
-      showToast(res.message || 'Error al eliminar usuario en la base de datos central.', 'error');
-      return { success: false, message: res.message || 'Error al eliminar usuario.' };
+      showToast(res.message || 'Error al desactivar usuario en la base de datos central.', 'error');
+      return { success: false, message: res.message || 'Error al desactivar usuario.' };
     }
 
-    if (Array.isArray(res.users)) {
-      setAllUsers(res.users);
-    } else {
-      setAllUsers((prev) => prev.filter((u) => u.id !== userId));
+    setAllUsers((prev) =>
+      prev.map((u) => (u.id === userId ? { ...u, status: 'inactive' as const } : u))
+    );
+
+    if (impersonatedUser?.id === userId) {
+      setImpersonatedUser(null);
+      try {
+        sessionStorage.removeItem(`${STORAGE_KEY_PREFIX}impersonated_user`);
+      } catch {}
     }
 
-    // If deleted current user, switch to admin
-    if (currentUserId === userId) {
-      const remainingAdmin = (res.users || allUsers).find((u) => u.id !== userId && u.role === 'admin') ||
-        (res.users || allUsers).find((u) => u.id !== userId);
-      if (remainingAdmin) {
-        setCurrentUserId(remainingAdmin.id);
-      }
-    }
-
-    showToast('Usuario eliminado correctamente de la Base de Datos Central', 'success');
+    void refreshUsers();
+    showToast('Usuario desactivado y sesiones revocadas en la Base de Datos Central', 'success');
     return { success: true, message: res.message };
   };
 
@@ -5780,64 +5940,75 @@ El Equipo de Lidacta`;
   }): Promise<{ success: boolean; message: string; emailId?: string }> => {
     const directUrl = `${window.location.origin}/complete-profile`;
     const subject = 'Te invitan a completar tu perfil en Lidacta';
-    let emailId: string | undefined;
 
     try {
       const payload = buildProfileInvitePayload(user, directUrl);
+      const csrfToken = csrfTokenRef.current || readCsrfCookie();
 
-      let res = await fetch('/api/user/complete-profile', {
+      const res = await fetch('/api/user/complete-profile', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
+        },
         body: JSON.stringify(payload),
       });
 
-      // Fallback a /api/users o /api/admin/invite
-      if (!res.ok && res.status === 404) {
-        res = await fetch('/api/users', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-          body: JSON.stringify(payload),
-        });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        const errMessage = safeString(
+          data?.message || data?.error,
+          'Las invitaciones legacy están deshabilitadas por seguridad. Utiliza el flujo oficial de Invitaciones V2.'
+        );
+        showToast(errMessage, 'error');
+        return {
+          success: false,
+          message: errMessage,
+        };
       }
 
-      if (res.ok) {
-        const data = await res.json().catch(() => ({}));
-        if (data.emailId) {
-          emailId = data.emailId;
-        }
-      }
-    } catch (err) {
-      console.warn('Could not reach backend to send profile invite email:', err);
+      const emailId = typeof data.emailId === 'string' ? data.emailId : undefined;
+      const inviteNotif: NotificationItem = {
+        id: `notif_invite_${Date.now()}`,
+        recipientRole: (user.role as UserRole) || 'leader',
+        recipientUserId: user.id,
+        companyId: user.companyId || '',
+        title: `Invitación de perfil enviada a ${user.name}`,
+        message: `Se envió correo a ${user.email} con enlace directo para completar su perfil de liderazgo.`,
+        type: 'registration',
+        timestamp: new Date().toISOString(),
+        read: false,
+        emailSimulated: {
+          from: 'Lidacta <notificaciones@taniapadierna.com>',
+          to: user.email,
+          replyTo: 'hola@lidacta.com',
+          subject,
+          bodyText: `¡Hola ${user.name}!\n\nLa administración de ${user.companyName || 'tu empresa'} te ha invitado a formar parte del programa directivo en Lidacta.\n\nPara habilitar tu acceso seguro y comenzar tu proceso de acompañamiento directivo personalizado, por favor ingresa al siguiente enlace y completa los datos de tu entorno operativo (Área, Puesto, WhatsApp y Personas a Cargo):\n\n${directUrl}\n\nDatos de acceso:\nUsuario: ${user.email}\nEmpresa: ${user.companyName || 'Lidacta'}\n\nEl contenido de tus conversaciones es privado y confidencial.\n\nAtentamente,\nEl Equipo de Lidacta`,
+          realEmailSent: true,
+          realEmailId: emailId,
+        },
+      };
+      setNotifications((prev) => [inviteNotif, ...prev]);
+      showToast(`Correo de invitación para completar perfil enviado a ${user.email}`, 'success');
+
+      return {
+        success: true,
+        emailId,
+        message: `Correo de invitación para completar perfil enviado a ${user.email}`,
+      };
+    } catch (err: any) {
+      const errMessage = safeString(
+        err?.message,
+        'No se pudo enviar la invitación legacy.'
+      );
+      showToast(errMessage, 'error');
+      return {
+        success: false,
+        message: errMessage,
+      };
     }
-
-    const inviteNotif: NotificationItem = {
-      id: `notif_invite_${Date.now()}`,
-      recipientRole: (user.role as UserRole) || 'leader',
-      recipientUserId: user.id,
-      companyId: user.companyId || '',
-      title: `Invitación de perfil enviada a ${user.name}`,
-      message: `Se envió correo a ${user.email} con enlace directo para completar su perfil de liderazgo.`,
-      type: 'registration',
-      timestamp: new Date().toISOString(),
-      read: false,
-      emailSimulated: {
-        from: 'Lidacta <notificaciones@taniapadierna.com>',
-        to: user.email,
-        replyTo: 'hola@lidacta.com',
-        subject,
-        bodyText: `¡Hola ${user.name}!\n\nLa administración de ${user.companyName || 'tu empresa'} te ha invitado a formar parte del programa directivo en Lidacta.\n\nPara habilitar tu acceso seguro y comenzar tu proceso de acompañamiento directivo personalizado, por favor ingresa al siguiente enlace y completa los datos de tu entorno operativo (Área, Puesto, WhatsApp y Personas a Cargo):\n\n${directUrl}\n\nDatos de acceso:\nUsuario: ${user.email}\nEmpresa: ${user.companyName || 'Lidacta'}\n\nEl contenido de tus conversaciones es privado y confidencial.\n\nAtentamente,\nEl Equipo de Lidacta`,
-        realEmailSent: true,
-        realEmailId: emailId,
-      },
-    };
-    setNotifications((prev) => [inviteNotif, ...prev]);
-    showToast(`Correo de invitación para completar perfil enviado a ${user.email}`, 'success');
-
-    return {
-      success: true,
-      emailId,
-      message: `Correo de invitación para completar perfil enviado a ${user.email}`,
-    };
   };
 
   return (
@@ -5871,6 +6042,7 @@ El Equipo de Lidacta`;
         showToast,
         hideToast,
         isAuthenticated,
+        isCheckingSession,
         isProfileComplete,
         forceCompleteProfile,
         sendProfileInvite,
@@ -5885,7 +6057,6 @@ El Equipo de Lidacta`;
         deleteTestSession,
         clearAllTestSessions,
         completeUserProfile,
-        registerOrSetPassword,
         switchUser,
         createNewUser,
         createUser,
@@ -5904,6 +6075,15 @@ El Equipo de Lidacta`;
         saveLearnings,
         updateCompanyContext,
         addCompany,
+        createCompanyV2,
+        refreshCompanies,
+        companySeatUsage,
+        invitationsByCompany,
+        fetchCompanySeatUsage,
+        updateCompanyQuotasV2,
+        fetchInvitationsV2,
+        createInvitationV2,
+        revokeInvitationV2,
         markNotificationsAsRead,
         openEmailDrawer,
         closeEmailDrawer,
