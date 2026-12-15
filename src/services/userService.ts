@@ -1,9 +1,10 @@
 import { UserProfile } from '../types/lidacta';
-import { emailService } from './emailService';
+import { readCsrfCookie } from './authService';
 import { safeString } from '../utils/safeError';
 
 export interface UserServiceResponse {
   success: boolean;
+  statusCode?: number;
   users: UserProfile[];
   user?: UserProfile;
   deletedId?: string;
@@ -39,8 +40,8 @@ export interface CreateUserPayload {
 }
 
 export interface CompleteProfilePayload {
-  userId: string;
-  email: string;
+  userId?: string;
+  email?: string;
   name?: string;
   role?: string;
   companyId?: string;
@@ -83,14 +84,33 @@ function getLocalCachedUsers(): UserProfile[] {
 function saveLocalCachedUsers(users: UserProfile[]) {
   try {
     if (typeof localStorage === 'undefined') return;
-    localStorage.setItem(LOCAL_USERS_KEY, JSON.stringify(users));
+    const sanitized = users.map((u) => {
+      const { password: _ignored, ...safeUser } = u as UserProfile & { password?: string };
+      return safeUser as UserProfile;
+    });
+    localStorage.setItem(LOCAL_USERS_KEY, JSON.stringify(sanitized));
   } catch {}
 }
 
-/**
- * Resilient Central Database Client with Synchronous Local Storage Backing.
- * Eliminates volatile RAM loss while syncing permanently with server files and API.
- */
+export function clearLocalUsersCache() {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.removeItem(LOCAL_USERS_KEY);
+  } catch {}
+}
+
+function buildAuthenticatedJsonHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  };
+  const csrfToken = readCsrfCookie();
+  if (csrfToken) {
+    headers['X-CSRF-Token'] = csrfToken;
+  }
+  return headers;
+}
+
 class UserService {
   private static instance: UserService;
 
@@ -104,13 +124,14 @@ class UserService {
   }
 
   /**
-   * Fetch live canonical users from the central database.
-   * Seamlessly falls back to local persistent cache if server is unreachable.
+   * Fetch live canonical users from the authenticated central database endpoint.
+   * Never fabricates success when server rejects (401/403) or is unreachable.
    */
   async getUsers(): Promise<UserServiceResponse> {
     try {
-      const response = await fetch(`${getApiBaseUrl()}/api/users`, {
+      const response = await fetch(`${getApiBaseUrl()}/api/v2/users?view=directory`, {
         method: 'GET',
+        credentials: 'include',
         cache: 'no-store',
         headers: {
           Accept: 'application/json',
@@ -119,126 +140,96 @@ class UserService {
         },
       });
 
-      if (response.ok) {
-        const data = await response.json();
-        if (data.success && Array.isArray(data.users)) {
-          saveLocalCachedUsers(data.users);
-          return {
-            success: true,
-            users: data.users as UserProfile[],
-            message: data.message || 'Usuarios obtenidos correctamente de la Base de Datos Central.',
-          };
-        }
-      }
+      const data = await response.json().catch(() => ({}));
 
-      // If response not ok or data empty, check local persistent cache
-      const cached = getLocalCachedUsers();
-      if (cached.length > 0) {
+      if (response.ok && data.success && Array.isArray(data.users)) {
+        saveLocalCachedUsers(data.users);
         return {
           success: true,
-          users: cached,
-          message: 'Usuarios cargados desde almacenamiento persistente local.',
+          statusCode: response.status,
+          users: data.users as UserProfile[],
+          message:
+            data.message ||
+            'Usuarios obtenidos correctamente de la Base de Datos Central.',
         };
       }
 
+      if (response.status === 401 || response.status === 403) {
+        clearLocalUsersCache();
+      }
+
+      const errorDetail = safeString(
+        data?.error || data?.message,
+        `Error del servidor (HTTP ${response.status})`
+      );
+      const messageDetail = safeString(
+        data?.message || data?.error,
+        'No se pudieron obtener usuarios del servidor central.'
+      );
+
+      return {
+        success: false,
+        statusCode: response.status,
+        users: [],
+        error: errorDetail,
+        message: messageDetail,
+      };
+    } catch (err: any) {
+      const networkError = safeString(err?.message, 'Error de conexión');
       return {
         success: false,
         users: [],
-        message: 'No se pudieron obtener usuarios del servidor central.',
-      };
-    } catch (err: any) {
-      console.warn('[userService.getUsers] Usando almacenamiento local persistente:', err?.message);
-      const cached = getLocalCachedUsers();
-      return {
-        success: cached.length > 0,
-        users: cached,
-        error: err?.message || 'Error de conexión',
-        message: cached.length > 0
-          ? 'Usuarios cargados desde almacenamiento persistente local.'
-          : 'No se pudo conectar con la Base de Datos Central.',
+        error: networkError,
+        message: 'No se pudo conectar con la Base de Datos Central.',
       };
     }
   }
 
   /**
-   * Create a new user synchronously in local cache and persist to central database.
+   * Legacy user creation client method (calls /api/register only, no /api/users fallback).
    */
   async createUser(payload: CreateUserPayload): Promise<UserServiceResponse> {
     const cached = getLocalCachedUsers();
-    const newId = `user_${Date.now()}`;
-    const localUser: UserProfile = {
-      id: newId,
-      name: payload.name.trim(),
-      email: payload.email.trim().toLowerCase(),
-      role: payload.role,
-      companyId: payload.companyId || '',
-      companyName: payload.companyName || 'Empresa Sin especificar',
-      position: payload.position || 'Líder',
-      area: payload.area || 'Operaciones',
-      birthDate: payload.birthDate || payload.fechaNacimiento || '1990-01-01',
-      directReports: payload.directReports ?? payload.personasACargo ?? 5,
-      whatsapp: payload.whatsapp || 'Sin especificar',
-      status: payload.status || 'active',
-      isProfileCompleted: Boolean(payload.isProfileCompleted || payload.isProfileComplete),
-      isProfileComplete: Boolean(payload.isProfileCompleted || payload.isProfileComplete),
-      createdAt: new Date().toISOString(),
-    };
-
-    // Update local cache immediately
-    const updatedCache = [localUser, ...cached.filter((u) => u.email.toLowerCase() !== localUser.email)];
-    saveLocalCachedUsers(updatedCache);
 
     try {
-      console.log(`[userService.createUser] 🚀 Enviando petición de registro a /api/register para: ${payload.email}...`);
-      let response = await fetch(`${getApiBaseUrl()}/api/register`, {
+      const response = await fetch(`${getApiBaseUrl()}/api/register`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
+        credentials: 'include',
+        headers: buildAuthenticatedJsonHeaders(),
         body: JSON.stringify(payload),
       });
 
-      // Fallback to /api/users if /api/register returned 404 or 405
-      if (response.status === 404 || response.status === 405) {
-        console.log(`[userService.createUser] /api/register no disponible (${response.status}), intentando /api/users...`);
-        response = await fetch(`${getApiBaseUrl()}/api/users`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          body: JSON.stringify(payload),
-        });
-      }
-
       const data = await response.json().catch(() => ({}));
-      console.log(`[userService.createUser] 📥 Respuesta del servidor (HTTP ${response.status}):`, data);
 
       if (response.ok && data.success) {
-        const finalUsers = (data.users as UserProfile[]) || updatedCache;
+        const finalUsers = (data.users as UserProfile[]) || cached;
         saveLocalCachedUsers(finalUsers);
         return {
           success: true,
-          user: data.user || localUser,
+          statusCode: response.status,
+          user: data.user,
           users: finalUsers,
           message: safeString(data.message, 'Usuario registrado exitosamente.'),
         };
       }
 
-      // If server returned an error (e.g. 400 or 500), extract string safely without passing raw objects
       const rawError = data?.error || data?.message;
-      const errorDetail = safeString(rawError, `Error en el servidor al registrar el usuario (HTTP ${response.status})`);
-      console.error(`[userService.createUser] ❌ El servidor rechazó el registro:`, errorDetail);
+      const errorDetail = safeString(
+        rawError,
+        `Error en el servidor al registrar el usuario (HTTP ${response.status})`
+      );
       return {
         success: false,
+        statusCode: response.status,
         error: errorDetail,
-        message: errorDetail,
+        message: safeString(data?.message || rawError, errorDetail),
         users: cached,
       };
     } catch (err: any) {
-      console.error('[userService.createUser] ❌ Error de red al registrar usuario:', err);
-      const networkError = safeString(err?.message, 'No se pudo conectar con el servidor para registrar el usuario.');
+      const networkError = safeString(
+        err?.message,
+        'No se pudo conectar con el servidor para registrar el usuario.'
+      );
       return {
         success: false,
         error: networkError,
@@ -249,248 +240,265 @@ class UserService {
   }
 
   /**
-   * Update user details in local cache and persist to central database.
+   * Update user details via authenticated PUT /api/users/:id only (no legacy POST fallbacks).
    */
-  async updateUser(userId: string, updates: Partial<UserProfile>): Promise<UserServiceResponse> {
+  async updateUser(
+    userId: string,
+    updates: Partial<UserProfile>
+  ): Promise<UserServiceResponse> {
     const cached = getLocalCachedUsers();
-    const idx = cached.findIndex((u) => u.id === userId);
-    let updatedLocalUser: UserProfile | undefined;
-    let updatedCache = [...cached];
-
-    if (idx !== -1) {
-      updatedLocalUser = { ...cached[idx], ...updates, updatedAt: new Date().toISOString() };
-      updatedCache[idx] = updatedLocalUser;
-      saveLocalCachedUsers(updatedCache);
-    }
 
     try {
-      // 1. Primary method: PUT /api/users/:id
-      let response = await fetch(`${getApiBaseUrl()}/api/users/${encodeURIComponent(userId)}`, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify(updates),
-      });
-
-      // 2. Fallback methods
-      if (response.status === 404 || response.status === 405) {
-        response = await fetch(`${getApiBaseUrl()}/api/users`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          body: JSON.stringify({ action: 'update', userId, updates }),
-        });
-      }
-
-      if (response.status === 404 || response.status === 405) {
-        response = await fetch(`${getApiBaseUrl()}/api/users/update`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          body: JSON.stringify({ userId, updates }),
-        });
-      }
+      const response = await fetch(
+        `${getApiBaseUrl()}/api/v2/users?id=${encodeURIComponent(userId)}`,
+        {
+          method: 'PUT',
+          credentials: 'include',
+          headers: buildAuthenticatedJsonHeaders(),
+          body: JSON.stringify(updates),
+        }
+      );
 
       const data = await response.json().catch(() => ({}));
 
       if (response.ok && data.success) {
-        const finalUsers = (data.users as UserProfile[]) || updatedCache;
+        const finalUsers = Array.isArray(data.users)
+          ? (data.users as UserProfile[])
+          : data.user
+          ? cached.map((u) => (u.id === userId ? (data.user as UserProfile) : u))
+          : cached;
         saveLocalCachedUsers(finalUsers);
         return {
           success: true,
-          user: data.user || updatedLocalUser,
+          statusCode: response.status,
+          user: data.user as UserProfile | undefined,
           users: finalUsers,
-          message: 'Perfil actualizado correctamente en la Base de Datos Central',
+          message: safeString(
+            data.message,
+            'Perfil actualizado correctamente en la Base de Datos Central'
+          ),
         };
       }
 
+      const rawError = data?.error || data?.message;
+      const errorDetail = safeString(
+        rawError,
+        `El servidor rechazó la actualización (HTTP ${response.status})`
+      );
       return {
-        success: true,
-        user: updatedLocalUser,
-        users: updatedCache,
-        message: 'Cambios guardados localmente.',
+        success: false,
+        statusCode: response.status,
+        error: errorDetail,
+        message: safeString(data?.message || rawError, errorDetail),
+        users: cached,
       };
     } catch (err: any) {
-      console.warn('[userService.updateUser] Guardado local completado:', err);
+      const networkError = safeString(err?.message, 'Error de conexión');
       return {
-        success: true,
-        user: updatedLocalUser,
-        users: updatedCache,
-        message: 'Cambios guardados en almacenamiento local.',
+        success: false,
+        error: networkError,
+        message: 'No se pudo conectar con el servidor para actualizar el perfil.',
+        users: cached,
       };
     }
   }
 
   /**
-   * Delete user from local cache and persist deletion to central database.
+   * Call DELETE /api/users/:id with session credentials & CSRF (no legacy POST fallbacks or fake success).
    */
   async deleteUser(userId: string): Promise<UserServiceResponse> {
     const cached = getLocalCachedUsers();
-    const filtered = cached.filter((u) => u.id !== userId);
-    saveLocalCachedUsers(filtered);
 
     try {
-      let response = await fetch(`${getApiBaseUrl()}/api/users/${encodeURIComponent(userId)}`, {
-        method: 'DELETE',
-        headers: { Accept: 'application/json' },
-      });
-
-      if (response.status === 404 || response.status === 405) {
-        response = await fetch(`${getApiBaseUrl()}/api/users`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          body: JSON.stringify({ action: 'delete', userId }),
-        });
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      const csrfToken = readCsrfCookie();
+      if (csrfToken) {
+        headers['X-CSRF-Token'] = csrfToken;
       }
 
-      if (response.status === 404 || response.status === 405) {
-        response = await fetch(`${getApiBaseUrl()}/api/users/delete`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          body: JSON.stringify({ action: 'delete', userId }),
-        });
-      }
+      const response = await fetch(
+        `${getApiBaseUrl()}/api/users/${encodeURIComponent(userId)}`,
+        {
+          method: 'DELETE',
+          credentials: 'include',
+          headers,
+        }
+      );
 
       const data = await response.json().catch(() => ({}));
       if (response.ok && data.success) {
-        const finalUsers = (data.users as UserProfile[]) || filtered;
+        const finalUsers = Array.isArray(data.users)
+          ? (data.users as UserProfile[])
+          : cached.filter((u) => u.id !== userId);
         saveLocalCachedUsers(finalUsers);
         return {
           success: true,
+          statusCode: response.status,
           deletedId: data.deletedId || userId,
           users: finalUsers,
-          message: 'Usuario eliminado correctamente de la Base de Datos Central',
+          message: safeString(
+            data.message,
+            'Usuario eliminado correctamente de la Base de Datos Central'
+          ),
         };
       }
 
+      const rawError = data?.error || data?.message;
+      const errorDetail = safeString(
+        rawError,
+        `El servidor rechazó la operación (HTTP ${response.status})`
+      );
       return {
-        success: true,
-        deletedId: userId,
-        users: filtered,
-        message: 'Usuario eliminado del almacenamiento local.',
+        success: false,
+        statusCode: response.status,
+        error: errorDetail,
+        message: safeString(data?.message || rawError, errorDetail),
+        users: cached,
       };
     } catch (err: any) {
-      console.warn('[userService.deleteUser] Eliminación local completada:', err);
+      const networkError = safeString(err?.message, 'Error de conexión');
       return {
-        success: true,
-        deletedId: userId,
-        users: filtered,
-        message: 'Usuario eliminado localmente.',
+        success: false,
+        error: networkError,
+        message: 'No se pudo conectar con el servidor para eliminar el usuario.',
+        users: cached,
       };
     }
   }
 
   /**
-   * Complete leader or user profile with guaranteed local storage backup & central DB sync.
+   * Deactivate user and revoke sessions via PATCH /api/v2/users?action=deactivate.
    */
-  async completeProfile(payload: CompleteProfilePayload): Promise<UserServiceResponse> {
+  async deactivateUserV2(userId: string): Promise<UserServiceResponse> {
     const cached = getLocalCachedUsers();
-    const cleanEmail = payload.email.trim().toLowerCase();
-    const targetIdx = cached.findIndex(
-      (u) => (payload.userId && u.id === payload.userId) || (cleanEmail && u.email.toLowerCase() === cleanEmail)
-    );
 
-    let updatedUser: UserProfile;
-    let updatedUsers = [...cached];
-
-    if (targetIdx !== -1) {
-      updatedUser = {
-        ...cached[targetIdx],
-        name: payload.name || cached[targetIdx].name,
-        companyName: payload.companyName || cached[targetIdx].companyName,
-        area: payload.area || cached[targetIdx].area,
-        position: payload.position || cached[targetIdx].position,
-        birthDate: payload.birthDate || payload.fechaNacimiento || cached[targetIdx].birthDate,
-        directReports: payload.directReports ?? payload.personasACargo ?? cached[targetIdx].directReports,
-        whatsapp: payload.whatsapp || cached[targetIdx].whatsapp,
-        isProfileCompleted: true,
-        isProfileComplete: true,
-        updatedAt: new Date().toISOString(),
-      };
-      updatedUsers[targetIdx] = updatedUser;
-    } else {
-      updatedUser = {
-        id: payload.userId || `user_${Date.now()}`,
-        name: payload.name || 'Usuario Lidacta',
-        email: cleanEmail,
-        role: (payload.role === 'admin' || payload.role === 'hr' || payload.role === 'leader') ? payload.role : 'leader',
-        companyId: payload.companyId || '',
-        companyName: payload.companyName,
-        position: payload.position || 'Líder',
-        area: payload.area || 'Operaciones',
-        birthDate: payload.birthDate || payload.fechaNacimiento || '1990-01-01',
-        directReports: payload.directReports ?? payload.personasACargo ?? 5,
-        whatsapp: payload.whatsapp,
-        status: 'active',
-        isProfileCompleted: true,
-        isProfileComplete: true,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
-      updatedUsers.unshift(updatedUser);
-    }
-
-    saveLocalCachedUsers(updatedUsers);
-
-    // Also persist completion flag directly in localStorage
     try {
-      if (typeof localStorage !== 'undefined') {
-        localStorage.setItem(`lidacta_profile_completed_${updatedUser.id}`, 'true');
-        if (cleanEmail) {
-          localStorage.setItem(`lidacta_profile_completed_${cleanEmail}`, 'true');
+      const response = await fetch(
+        `${getApiBaseUrl()}/api/v2/users?action=deactivate`,
+        {
+          method: 'PATCH',
+          credentials: 'include',
+          headers: buildAuthenticatedJsonHeaders(),
+          body: JSON.stringify({ userId }),
         }
+      );
+
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.success) {
+        const updatedUser = data.user as UserProfile | undefined;
+        const finalUsers = updatedUser
+          ? cached.map((u) => (u.id === userId ? { ...u, ...updatedUser, status: 'inactive' as const } : u))
+          : cached.map((u) => (u.id === userId ? { ...u, status: 'inactive' as const } : u));
+        saveLocalCachedUsers(finalUsers);
+        return {
+          success: true,
+          statusCode: response.status,
+          user: updatedUser,
+          deletedId: userId,
+          users: finalUsers,
+          message: safeString(
+            data.message,
+            'Usuario desactivado y sesiones revocadas en la Base de Datos Central.'
+          ),
+        };
       }
-    } catch {}
+
+      const rawError = data?.error || data?.message;
+      const errorDetail = safeString(
+        rawError,
+        `El servidor rechazó la desactivación (HTTP ${response.status})`
+      );
+      return {
+        success: false,
+        statusCode: response.status,
+        error: errorDetail,
+        message: safeString(data?.message || rawError, errorDetail),
+        users: cached,
+      };
+    } catch (err: any) {
+      const networkError = safeString(err?.message, 'Error de conexión');
+      return {
+        success: false,
+        error: networkError,
+        message: 'No se pudo conectar con el servidor para desactivar el usuario.',
+        users: cached,
+      };
+    }
+  }
+
+  /**
+   * Complete authenticated user's own profile via POST /api/v2/users?action=complete-profile.
+   * Persists local flags strictly after server confirmation.
+   */
+  async completeProfile(
+    payload: CompleteProfilePayload
+  ): Promise<UserServiceResponse> {
+    const cached = getLocalCachedUsers();
 
     try {
-      const response = await fetch(`${getApiBaseUrl()}/api/user/complete-profile`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify(payload),
-      });
+      const response = await fetch(
+        `${getApiBaseUrl()}/api/v2/users?action=complete-profile`,
+        {
+          method: 'POST',
+          credentials: 'include',
+          headers: buildAuthenticatedJsonHeaders(),
+          body: JSON.stringify(payload),
+        }
+      );
 
       const data = await response.json().catch(() => ({}));
 
       if (response.ok && data.success) {
-        const finalUser = data.user || updatedUser;
-        const finalUsers = (data.users as UserProfile[]) || updatedUsers;
+        const finalUser = data.user as UserProfile | undefined;
+        const finalUsers = Array.isArray(data.users)
+          ? (data.users as UserProfile[])
+          : cached;
         saveLocalCachedUsers(finalUsers);
+        try {
+          if (typeof localStorage !== 'undefined' && finalUser?.id) {
+            localStorage.setItem(
+              `lidacta_profile_completed_${finalUser.id}`,
+              'true'
+            );
+            if (finalUser.email) {
+              localStorage.setItem(
+                `lidacta_profile_completed_${finalUser.email.toLowerCase()}`,
+                'true'
+              );
+            }
+          }
+        } catch {}
         return {
           success: true,
+          statusCode: response.status,
           user: finalUser,
           users: finalUsers,
-          message: 'Perfil completado y guardado permanentemente en la Base de Datos Central.',
+          message: safeString(
+            data.message,
+            'Perfil completado y guardado permanentemente en la Base de Datos Central.'
+          ),
         };
       }
 
+      const rawError = data?.error || data?.message;
+      const errorDetail = safeString(
+        rawError,
+        `No se pudo completar el perfil (HTTP ${response.status})`
+      );
       return {
-        success: true,
-        user: updatedUser,
-        users: updatedUsers,
-        message: 'Perfil guardado y completado exitosamente.',
+        success: false,
+        statusCode: response.status,
+        error: errorDetail,
+        message: safeString(data?.message || rawError, errorDetail),
+        users: cached,
       };
     } catch (err: any) {
-      console.warn('[userService.completeProfile] Red lentitud detectada; perfil persistido localmente:', err);
+      const networkError = safeString(err?.message, 'Error de conexión');
       return {
-        success: true,
-        user: updatedUser,
-        users: updatedUsers,
-        message: 'Perfil completado y guardado en almacenamiento seguro.',
+        success: false,
+        error: networkError,
+        message: 'No se pudo conectar con el servidor para completar el perfil.',
+        users: cached,
       };
     }
   }
@@ -516,28 +524,16 @@ class UserService {
           latencyMs,
           lastChecked: new Date(),
           usersCount: data.usersCount || 0,
-          dbSource: data.dbSource || data.databaseFile || 'Base de Datos Central (users.json)',
-        };
-      }
-
-      // Fallback ping to /api/users
-      const usersRes = await fetch(`${getApiBaseUrl()}/api/users`, { cache: 'no-store' });
-      const latencyMs2 = Math.round(performance.now() - startTime);
-
-      if (usersRes.ok) {
-        const uData = await usersRes.json();
-        return {
-          connected: true,
-          latencyMs: latencyMs2,
-          lastChecked: new Date(),
-          usersCount: Array.isArray(uData.users) ? uData.users.length : 0,
-          dbSource: uData.dbSource || 'Base de Datos Central',
+          dbSource:
+            data.dbSource ||
+            data.databaseFile ||
+            'Base de Datos Central (users.json)',
         };
       }
 
       return {
         connected: false,
-        latencyMs: latencyMs2,
+        latencyMs,
         lastChecked: new Date(),
         usersCount: getLocalCachedUsers().length,
         dbSource: 'Almacenamiento Local Resiliente',
