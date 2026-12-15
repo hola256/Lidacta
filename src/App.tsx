@@ -7,8 +7,6 @@ import { AdminView } from './components/AdminView';
 import { LoginView } from './components/LoginView';
 import { CompleteProfileView } from './components/CompleteProfileView';
 import { EmailSimulatorDrawer } from './components/EmailSimulatorDrawer';
-import { NewUserModal } from './components/NewUserModal';
-import { WelcomeModal } from './components/WelcomeModal';
 import { RoleWelcomeModal } from './components/RoleWelcomeModal';
 import { AdminProfileModal } from './components/AdminProfileModal';
 import { LeaderProfileModal } from './components/LeaderProfileModal';
@@ -18,7 +16,22 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { isHumanResourcesRole, isAdminRole } from './utils/roleUtils';
 
 const AppContent: React.FC = () => {
-  const { currentUser, isAuthenticated, isProfileComplete } = useLidacta();
+  const { currentUser, isAuthenticated, isCheckingSession, isProfileComplete } = useLidacta();
+
+  if (isCheckingSession) {
+    return (
+      <ErrorBoundary>
+        <div className="min-h-screen w-full bg-[#2D1B4E] flex flex-col items-center justify-center gap-5 p-6">
+          <img
+            src="/logo.svg"
+            alt="Lidacta"
+            className="h-14 w-auto object-contain select-none"
+          />
+          <div className="w-7 h-7 border-2 border-[#F7B538] border-t-transparent rounded-full animate-spin" />
+        </div>
+      </ErrorBoundary>
+    );
+  }
 
   // If user is not authenticated, show the login portal in Ciruela Noche (#2D1B4E)
   if (!isAuthenticated) {
@@ -66,8 +79,6 @@ const AppContent: React.FC = () => {
         </main>
 
         <EmailSimulatorDrawer />
-        <NewUserModal />
-        <WelcomeModal />
         <RoleWelcomeModal />
         <AdminProfileModal />
         <LeaderProfileModal />

@@ -1,34 +1,13 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { useLidacta } from '../context/LidactaContext';
-import { Sparkles, Mail, CheckCircle2, Send, ExternalLink } from 'lucide-react';
+import { Sparkles, Mail, CheckCircle2 } from 'lucide-react';
 
 export const WelcomeModal: React.FC = () => {
-  const { currentUser, welcomeModalData, closeWelcomeModal, openEmailDrawer, sendProfileInvite } = useLidacta();
-  const [isSendingInvite, setIsSendingInvite] = useState(false);
-  const [inviteSent, setInviteSent] = useState(false);
+  const { welcomeModalData, closeWelcomeModal, openEmailDrawer } = useLidacta();
 
   if (!welcomeModalData) return null;
 
   const { user } = welcomeModalData;
-
-  const handleSendInvite = async () => {
-    setIsSendingInvite(true);
-    try {
-      await sendProfileInvite({
-        id: user.id,
-        email: user.email,
-        name: user.name,
-        companyName: user.companyName,
-        role: user.role,
-      });
-      setInviteSent(true);
-    } catch (e) {
-      console.warn('Error sending profile invite:', e);
-      setInviteSent(true);
-    } finally {
-      setIsSendingInvite(false);
-    }
-  };
 
   return (
     <div className="fixed inset-0 z-50 overflow-y-auto bg-[#2D1B4E]/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 animate-in fade-in">
@@ -53,56 +32,11 @@ export const WelcomeModal: React.FC = () => {
         <div className="p-3.5 sm:p-4 bg-[#FFF7EF] rounded-xl border border-[#493447]/10 text-xs text-left text-[#4A3F55] space-y-1.5">
           <div className="flex items-center gap-1.5 font-bold text-[#2D1B4E]">
             <CheckCircle2 className="w-4 h-4 text-[#246B2A] shrink-0" />
-            <span>Notificación y correo de bienvenida generados:</span>
+            <span>Onboarding inicial automático:</span>
           </div>
           <p className="text-[11px] leading-relaxed">
-            Se ha disparado automáticamente el correo electrónico de bienvenida institucional a <strong>{user.email}</strong>.
+            Cuando <strong>{user.email}</strong> inicie sesión en Lidacta, la plataforma le solicitará automáticamente completar su perfil operativo antes de acceder al panel.
           </p>
-        </div>
-
-        {/* Dedicated Option: Enviar correo al usuario para completar su perfil */}
-        <div className="p-3.5 sm:p-4 bg-[#FFFDF9] rounded-xl border-2 border-dashed border-[#F7B538] text-xs text-left space-y-2.5">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Send className="w-4 h-4 text-[#BF3A1B] shrink-0" />
-              <span className="font-bold text-[#2D1B4E]">Invitación de Onboarding / Completar Perfil:</span>
-            </div>
-            {inviteSent && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#246B2A]/10 text-[#246B2A] font-bold text-[10px]">
-                <CheckCircle2 className="w-3 h-3" /> Enviado
-              </span>
-            )}
-          </div>
-          <p className="text-[11px] text-[#4A3F55] leading-relaxed">
-            Envía un correo con el enlace directo para que el usuario ingrese a Lidacta y complete su perfil operativo (Área, Puesto, WhatsApp y Personas a Cargo) antes de su primera sesión.
-          </p>
-          <button
-            type="button"
-            onClick={handleSendInvite}
-            disabled={isSendingInvite}
-            className={`w-full min-h-[44px] px-4 py-2.5 rounded-xl font-bold text-xs flex items-center justify-center gap-2 transition-all cursor-pointer shadow-sm active:scale-98 ${
-              inviteSent
-                ? 'bg-[#246B2A] text-white hover:bg-[#1E5622]'
-                : 'bg-[#2D1B4E] hover:bg-[#3D2666] text-[#FFFDF9]'
-            }`}
-          >
-            {isSendingInvite ? (
-              <>
-                <div className="w-4 h-4 border-2 border-[#F7B538] border-t-transparent rounded-full animate-spin" />
-                <span>Enviando invitación a {user.email}...</span>
-              </>
-            ) : inviteSent ? (
-              <>
-                <CheckCircle2 className="w-4 h-4 text-[#F7B538]" />
-                <span>¡Invitación para completar perfil enviada! (Reenviar)</span>
-              </>
-            ) : (
-              <>
-                <Send className="w-4 h-4 text-[#F7B538]" />
-                <span>Enviar invitación para completar perfil</span>
-              </>
-            )}
-          </button>
         </div>
 
         {/* Footer Action Buttons */}

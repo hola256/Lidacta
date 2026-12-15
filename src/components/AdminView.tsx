@@ -41,7 +41,6 @@ import {
   UserPlus,
   Filter,
   RefreshCw,
-  Send,
   BookOpen,
   Library,
   Globe,
@@ -57,6 +56,13 @@ export const AdminView: React.FC = () => {
     companies,
     updateCompanyContext,
     addCompany,
+    createCompanyV2,
+    companySeatUsage,
+    invitationsByCompany,
+    fetchCompanySeatUsage,
+    updateCompanyQuotasV2,
+    fetchInvitationsV2,
+    revokeInvitationV2,
     mentorships,
     allUsers,
     currentUser,
@@ -74,7 +80,6 @@ export const AdminView: React.FC = () => {
     lastDbSync,
     dbLatencyMs,
     updateUser,
-    sendProfileInvite,
     impersonateUser,
     impersonateRole,
     openRoleWelcomeModal,
@@ -349,27 +354,22 @@ export const AdminView: React.FC = () => {
   const [userToEdit, setUserToEdit] = useState<UserProfile | null>(null);
   const [userToDelete, setUserToDelete] = useState<UserProfile | null>(null);
   const [userToView, setUserToView] = useState<UserProfile | null>(null);
-  const [sendingInviteUserId, setSendingInviteUserId] = useState<string | null>(null);
-  const [invitedUserIds, setInvitedUserIds] = useState<Record<string, boolean>>({});
 
-  const handleSendInviteToUser = async (u: UserProfile) => {
-    setSendingInviteUserId(u.id);
-    try {
-      await sendProfileInvite({
-        id: u.id,
-        email: u.email,
-        name: u.name,
-        companyId: u.companyId,
-        companyName: u.companyName,
-        role: u.role,
-      });
-      setInvitedUserIds((prev) => ({ ...prev, [u.id]: true }));
-    } catch (err) {
-      console.warn('Error al enviar invitación:', err);
-    } finally {
-      setSendingInviteUserId(null);
-    }
-  };
+  const [isNewCompanyOpen, setIsNewCompanyOpen] = useState(false);
+  const [newCompanyName, setNewCompanyName] = useState('');
+  const [newCompanyIndustry, setNewCompanyIndustry] = useState('');
+  const [newCompanyLeaderLimit, setNewCompanyLeaderLimit] = useState(5);
+  const [newCompanyHrLimit, setNewCompanyHrLimit] = useState(2);
+  const [isCreatingCompany, setIsCreatingCompany] = useState(false);
+  const [isAddingAttachment, setIsAddingAttachment] = useState(false);
+  const [newAttachmentName, setNewAttachmentName] = useState('');
+
+  // Quotas & Invitations V2 state
+  const [quotaLeaderInput, setQuotaLeaderInput] = useState<number>(5);
+  const [quotaHrInput, setQuotaHrInput] = useState<number>(2);
+  const [quotaReasonInput, setQuotaReasonInput] = useState('');
+  const [isSavingQuotas, setIsSavingQuotas] = useState(false);
+  const [revokingInvitationId, setRevokingInvitationId] = useState<string | null>(null);
 
   // Auto-refresh users on initial mount and whenever the users directory tab is viewed
   useEffect(() => {
@@ -379,8 +379,24 @@ export const AdminView: React.FC = () => {
   useEffect(() => {
     if (activeTab === 'users') {
       refreshUsers();
+      if (selectedCompanyId) {
+        void fetchCompanySeatUsage(selectedCompanyId);
+        void fetchInvitationsV2(selectedCompanyId);
+      }
     }
-  }, [activeTab]);
+  }, [activeTab, selectedCompanyId]);
+
+  const currentSeatReport = selectedCompanyId ? companySeatUsage[selectedCompanyId] : undefined;
+  const currentCompanyInvitations = selectedCompanyId
+    ? invitationsByCompany[selectedCompanyId] || []
+    : [];
+
+  useEffect(() => {
+    if (currentSeatReport?.company) {
+      setQuotaLeaderInput(currentSeatReport.company.leaderSeatLimit);
+      setQuotaHrInput(currentSeatReport.company.hrSeatLimit);
+    }
+  }, [currentSeatReport]);
 
   const filteredUsersList = useMemo(() => {
     return allUsers.filter((u) => {
@@ -443,6 +459,33 @@ export const AdminView: React.FC = () => {
   const [newLinkUrl, setNewLinkUrl] = useState('');
   const [saveSuccessMsg, setSaveSuccessMsg] = useState('');
 
+  // Sync selectedCompanyId & form values whenever V2 companies load
+  useEffect(() => {
+    if (companies.length === 0) return;
+    const valid = companies.some((c) => c.id === selectedCompanyId);
+    if (!valid) {
+      setSelectedCompanyId(companies[0].id);
+    }
+  }, [companies, selectedCompanyId]);
+
+  useEffect(() => {
+    if (!currentCompany) return;
+    setOnboardingValues(currentCompany.values || '');
+    setOnboardingPhilosophy(currentCompany.philosophy || '');
+    setOnboardingCulture(currentCompany.culture || '');
+    setOnboardingIndustry(currentCompany.industry || '');
+    setOnboardingRhythm(currentCompany.workRhythm || '');
+    setOnboardingCompetencies(currentCompany.expectedCompetencies?.join(', ') || '');
+  }, [
+    currentCompany?.id,
+    currentCompany?.values,
+    currentCompany?.philosophy,
+    currentCompany?.culture,
+    currentCompany?.industry,
+    currentCompany?.workRhythm,
+    currentCompany?.updatedAt,
+  ]);
+
   // Switch company in onboarding
   const handleSelectCompanyInOnboarding = (compId: string) => {
     setSelectedCompanyId(compId);
@@ -458,14 +501,45 @@ export const AdminView: React.FC = () => {
     }
   };
 
-  const handleSaveOnboarding = () => {
+  const handleCreateCompany = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = newCompanyName.trim();
+    if (!cleanName) return;
+
+    setIsCreatingCompany(true);
+    try {
+      const res = await createCompanyV2({
+        name: cleanName,
+        industry: newCompanyIndustry.trim() || 'Sector Empresarial',
+        values: '',
+        philosophy: '',
+        culture: '',
+        workRhythm: '',
+        expectedCompetencies: [],
+        webLinks: [],
+        attachments: [],
+        leaderSeatLimit: Math.max(0, Number(newCompanyLeaderLimit) || 0),
+        hrSeatLimit: Math.max(0, Number(newCompanyHrLimit) || 0),
+      });
+      if (res.success && res.company) {
+        setSelectedCompanyId(res.company.id);
+        setNewCompanyName('');
+        setNewCompanyIndustry('');
+        setIsNewCompanyOpen(false);
+      }
+    } finally {
+      setIsCreatingCompany(false);
+    }
+  };
+
+  const handleSaveOnboarding = async () => {
     if (!currentCompany) return;
     const competenciesList = onboardingCompetencies
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
 
-    updateCompanyContext(selectedCompanyId, {
+    const res = await updateCompanyContext(selectedCompanyId, {
       values: onboardingValues,
       philosophy: onboardingPhilosophy,
       culture: onboardingCulture,
@@ -474,36 +548,67 @@ export const AdminView: React.FC = () => {
       expectedCompetencies: competenciesList,
     });
 
-    setSaveSuccessMsg('¡Contexto de la empresa guardado exitosamente para la Etapa Cero!');
-    setTimeout(() => setSaveSuccessMsg(''), 4000);
+    if (res.success) {
+      setSaveSuccessMsg('¡Contexto de la empresa guardado exitosamente en la Base de Datos Central!');
+      setTimeout(() => setSaveSuccessMsg(''), 4000);
+    }
   };
 
-  const handleAddLink = () => {
+  const handleAddLink = async () => {
     if (!currentCompany || !newLinkTitle || !newLinkUrl) return;
     const currentLinks = currentCompany.webLinks || [];
-    updateCompanyContext(selectedCompanyId, {
-      webLinks: [...currentLinks, { title: newLinkTitle, url: newLinkUrl }],
+    await updateCompanyContext(selectedCompanyId, {
+      webLinks: [...currentLinks, { title: newLinkTitle.trim(), url: newLinkUrl.trim() }],
     });
     setNewLinkTitle('');
     setNewLinkUrl('');
   };
 
-  const handleAddAttachmentMock = () => {
-    if (!currentCompany) return;
-    const filename = prompt('Nombre del documento / manual adjunto:', 'Guia_Liderazgo_Operativo_2026.pdf');
-    if (!filename) return;
+  const handleAddAttachmentSubmit = async () => {
+    if (!currentCompany || !newAttachmentName.trim()) return;
     const currentAttach = currentCompany.attachments || [];
-    updateCompanyContext(selectedCompanyId, {
+    await updateCompanyContext(selectedCompanyId, {
       attachments: [
         ...currentAttach,
         {
-          name: filename,
+          name: newAttachmentName.trim(),
           size: '1.9 MB',
           type: 'application/pdf',
           date: new Date().toISOString().split('T')[0],
         },
       ],
     });
+    setNewAttachmentName('');
+    setIsAddingAttachment(false);
+  };
+
+  const handleSaveQuotas = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedCompanyId) return;
+    setIsSavingQuotas(true);
+    try {
+      const res = await updateCompanyQuotasV2(
+        selectedCompanyId,
+        Math.max(0, Number(quotaLeaderInput) || 0),
+        Math.max(0, Number(quotaHrInput) || 0),
+        quotaReasonInput.trim() || 'Ajuste desde panel administrativo'
+      );
+      if (res.success) {
+        setQuotaReasonInput('');
+      }
+    } finally {
+      setIsSavingQuotas(false);
+    }
+  };
+
+  const handleRevokeInvitation = async (invitationId: string) => {
+    if (!selectedCompanyId) return;
+    setRevokingInvitationId(invitationId);
+    try {
+      await revokeInvitationV2(invitationId, selectedCompanyId);
+    } finally {
+      setRevokingInvitationId(null);
+    }
   };
 
   // Filtered mentorships for segmentation (strictly excludes QA test sessions)
@@ -768,20 +873,102 @@ export const AdminView: React.FC = () => {
               </div>
             </div>
 
-            <div className="flex items-center gap-2 w-full sm:w-auto">
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
               <select
                 value={selectedCompanyId}
                 onChange={(e) => handleSelectCompanyInOnboarding(e.target.value)}
-                className="px-3 py-2 bg-[#FFF7EF] border border-[#493447]/15 rounded-xl text-xs font-bold text-[#2D1B4E] focus:outline-none focus:ring-1 focus:ring-[#BF3A1B] cursor-pointer"
+                className="px-3 py-2 min-h-[42px] bg-[#FFF7EF] border border-[#493447]/15 rounded-xl text-xs font-bold text-[#2D1B4E] focus:outline-none focus:ring-1 focus:ring-[#BF3A1B] cursor-pointer"
               >
                 {companies.map((c) => (
                   <option key={c.id} value={c.id}>
-                    {c.name} ({c.industry})
+                    {c.name} ({c.industry || 'General'})
                   </option>
                 ))}
               </select>
+              <button
+                type="button"
+                onClick={() => setIsNewCompanyOpen((prev) => !prev)}
+                className="min-h-[42px] px-3.5 py-2 bg-[#2D1B4E] hover:bg-[#3D2666] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5 text-[#F7B538]" />
+                <span>Nueva Empresa</span>
+              </button>
             </div>
           </div>
+
+          {isNewCompanyOpen && (
+            <form
+              onSubmit={handleCreateCompany}
+              className="bg-white border-2 border-[#2D1B4E]/15 rounded-2xl p-5 shadow-xs space-y-4 text-xs animate-in fade-in"
+            >
+              <div className="flex items-center justify-between">
+                <h3 className="font-heading font-bold text-sm text-[#2D1B4E]">
+                  Registrar Nueva Empresa (Base de Datos Central V2)
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setIsNewCompanyOpen(false)}
+                  className="text-xs font-semibold text-[#4A3F55] hover:text-[#2D1B4E] cursor-pointer"
+                >
+                  Cerrar
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                <div className="sm:col-span-2 space-y-1">
+                  <label className="font-bold text-[#2D1B4E] block">Nombre de la Empresa *</label>
+                  <input
+                    type="text"
+                    required
+                    value={newCompanyName}
+                    onChange={(e) => setNewCompanyName(e.target.value)}
+                    placeholder="Ej. Grupo Industrial del Bajío"
+                    className="w-full p-2.5 bg-[#FFF7EF]/50 border border-[#493447]/15 rounded-xl text-xs text-[#2D1B4E]"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="font-bold text-[#2D1B4E] block">Industria</label>
+                  <input
+                    type="text"
+                    value={newCompanyIndustry}
+                    onChange={(e) => setNewCompanyIndustry(e.target.value)}
+                    placeholder="Ej. Manufactura"
+                    className="w-full p-2.5 bg-[#FFF7EF]/50 border border-[#493447]/15 rounded-xl text-xs text-[#2D1B4E]"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-1">
+                    <label className="font-bold text-[#2D1B4E] block">Cupo Líderes</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={newCompanyLeaderLimit}
+                      onChange={(e) => setNewCompanyLeaderLimit(Number(e.target.value))}
+                      className="w-full p-2.5 bg-[#FFF7EF]/50 border border-[#493447]/15 rounded-xl text-xs text-[#2D1B4E]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="font-bold text-[#2D1B4E] block">Cupo RH</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={newCompanyHrLimit}
+                      onChange={(e) => setNewCompanyHrLimit(Number(e.target.value))}
+                      className="w-full p-2.5 bg-[#FFF7EF]/50 border border-[#493447]/15 rounded-xl text-xs text-[#2D1B4E]"
+                    />
+                  </div>
+                </div>
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="submit"
+                  disabled={isCreatingCompany}
+                  className="min-h-[40px] px-5 py-2 bg-[#BF3A1B] hover:bg-[#a63014] text-white font-bold rounded-xl cursor-pointer disabled:opacity-50"
+                >
+                  {isCreatingCompany ? 'Registrando...' : 'Crear Empresa'}
+                </button>
+              </div>
+            </form>
+          )}
 
           {/* Context Editor Card */}
           <div className="bg-white border border-[#493447]/10 rounded-2xl p-6 sm:p-8 shadow-xs space-y-6">
@@ -924,12 +1111,32 @@ export const AdminView: React.FC = () => {
                     Archivos y Manuales Adjuntos
                   </span>
                   <button
-                    onClick={handleAddAttachmentMock}
+                    type="button"
+                    onClick={() => setIsAddingAttachment((prev) => !prev)}
                     className="text-xs font-semibold text-[#BF3A1B] hover:underline cursor-pointer"
                   >
                     + Adjuntar archivo
                   </button>
                 </div>
+
+                {isAddingAttachment && (
+                  <div className="flex items-center gap-2 text-xs">
+                    <input
+                      type="text"
+                      value={newAttachmentName}
+                      onChange={(e) => setNewAttachmentName(e.target.value)}
+                      placeholder="Nombre del documento (ej. Guia_Liderazgo_2026.pdf)"
+                      className="flex-1 p-2 min-h-[40px] bg-[#FFF7EF]/50 border border-[#493447]/15 rounded-xl text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddAttachmentSubmit}
+                      className="min-h-[40px] px-3 py-1.5 bg-[#2D1B4E] text-white rounded-xl font-bold cursor-pointer"
+                    >
+                      Guardar
+                    </button>
+                  </div>
+                )}
 
                 <div className="space-y-1.5">
                   {(currentCompany.attachments || []).map((att, idx) => (
@@ -2382,9 +2589,173 @@ export const AdminView: React.FC = () => {
                 className="min-h-[44px] px-4 py-2.5 bg-[#BF3A1B] hover:bg-[#a63014] text-white font-bold text-xs rounded-xl shadow-xs transition-all cursor-pointer flex items-center justify-center gap-2 active:scale-95 shrink-0"
               >
                 <UserPlus className="w-4 h-4" />
-                <span>+ Agregar Usuario</span>
+                <span>+ Invitar Usuario</span>
               </button>
             </div>
+          </div>
+
+          {/* Commercial Quotas & V2 Invitations Panel */}
+          <div className="bg-[#FFF7EF]/60 border border-[#493447]/15 rounded-2xl p-4 sm:p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h4 className="font-heading font-bold text-sm text-[#2D1B4E] flex items-center gap-2">
+                  <Building2 className="w-4 h-4 text-[#BF3A1B]" />
+                  <span>Cupos Comerciales e Invitaciones V2 por Empresa</span>
+                </h4>
+                <p className="text-[11px] text-[#4A3F55]/75">
+                  Contabiliza usuarios activos de producción e invitaciones pendientes vigentes (30 días).
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <select
+                  value={selectedCompanyId}
+                  onChange={(e) => setSelectedCompanyId(e.target.value)}
+                  className="px-3 py-2 min-h-[40px] bg-white border border-[#493447]/15 rounded-xl text-xs font-bold text-[#2D1B4E]"
+                >
+                  {companies.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (selectedCompanyId) {
+                      void fetchCompanySeatUsage(selectedCompanyId);
+                      void fetchInvitationsV2(selectedCompanyId);
+                    }
+                  }}
+                  className="min-h-[40px] px-3 py-2 bg-white hover:bg-[#FFD3BF]/30 border border-[#493447]/15 rounded-xl text-xs font-bold text-[#2D1B4E] cursor-pointer"
+                >
+                  Actualizar
+                </button>
+              </div>
+            </div>
+
+            {currentSeatReport && (
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 text-xs">
+                <div className="p-3.5 bg-white border border-[#493447]/10 rounded-xl space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-[#2D1B4E]">Cupos de Líderes</span>
+                    {currentSeatReport.usage.leader.isOverLimit && (
+                      <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 font-bold text-[10px]">
+                        Sobrecupo (+{currentSeatReport.usage.leader.overLimitCount})
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-lg font-heading font-extrabold text-[#2D1B4E] tabular-nums">
+                    {currentSeatReport.usage.leader.consumedCount} / {currentSeatReport.usage.leader.limit}
+                  </div>
+                  <p className="text-[11px] text-[#4A3F55]/75">
+                    {currentSeatReport.usage.leader.activeProductionCount} activos · {currentSeatReport.usage.leader.pendingInvitationCount} invitaciones pendientes · {currentSeatReport.usage.leader.availableCount} disponibles
+                  </p>
+                </div>
+
+                <div className="p-3.5 bg-white border border-[#493447]/10 rounded-xl space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-[#2D1B4E]">Cupos de Recursos Humanos</span>
+                    {currentSeatReport.usage.hr.isOverLimit && (
+                      <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 font-bold text-[10px]">
+                        Sobrecupo (+{currentSeatReport.usage.hr.overLimitCount})
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-lg font-heading font-extrabold text-[#2D1B4E] tabular-nums">
+                    {currentSeatReport.usage.hr.consumedCount} / {currentSeatReport.usage.hr.limit}
+                  </div>
+                  <p className="text-[11px] text-[#4A3F55]/75">
+                    {currentSeatReport.usage.hr.activeProductionCount} activos · {currentSeatReport.usage.hr.pendingInvitationCount} invitaciones pendientes · {currentSeatReport.usage.hr.availableCount} disponibles
+                  </p>
+                </div>
+
+                <form onSubmit={handleSaveQuotas} className="p-3.5 bg-white border border-[#493447]/10 rounded-xl space-y-2">
+                  <span className="font-bold text-[#2D1B4E] block">Ajustar Cupos de la Empresa</span>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="text-[10px] text-[#4A3F55] block">Límite Líderes</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={quotaLeaderInput}
+                        onChange={(e) => setQuotaLeaderInput(Number(e.target.value))}
+                        className="w-full p-1.5 bg-[#FFF7EF]/50 border border-[#493447]/15 rounded-lg text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-[#4A3F55] block">Límite RH</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={quotaHrInput}
+                        onChange={(e) => setQuotaHrInput(Number(e.target.value))}
+                        className="w-full p-1.5 bg-[#FFF7EF]/50 border border-[#493447]/15 rounded-lg text-xs"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={quotaReasonInput}
+                      onChange={(e) => setQuotaReasonInput(e.target.value)}
+                      placeholder="Motivo del ajuste (auditoría)"
+                      className="flex-1 p-1.5 bg-[#FFF7EF]/50 border border-[#493447]/15 rounded-lg text-[11px]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isSavingQuotas}
+                      className="px-3 py-1.5 bg-[#2D1B4E] hover:bg-[#3D2666] text-white font-bold rounded-lg text-[11px] cursor-pointer disabled:opacity-50"
+                    >
+                      {isSavingQuotas ? 'Guardando...' : 'Guardar'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
+
+            {currentCompanyInvitations.length > 0 && (
+              <div className="bg-white border border-[#493447]/10 rounded-xl overflow-hidden">
+                <div className="px-3.5 py-2 bg-[#FFF7EF] border-b border-[#493447]/10 text-[11px] font-bold text-[#2D1B4E]">
+                  Invitaciones Emitidas ({currentCompanyInvitations.length})
+                </div>
+                <div className="divide-y divide-[#493447]/5 text-xs">
+                  {currentCompanyInvitations.map((inv) => (
+                    <div key={inv.id} className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-semibold text-[#2D1B4E] truncate">{inv.email}</span>
+                        <span className="px-1.5 py-0.5 rounded bg-[#FFD3BF]/60 text-[#BF3A1B] font-bold text-[10px] uppercase">
+                          {inv.role}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full font-bold text-[10px] ${
+                            inv.status === 'pending'
+                              ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                              : inv.status === 'accepted'
+                                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                : 'bg-slate-100 text-slate-600'
+                          }`}
+                        >
+                          {inv.status}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-3 text-[11px] text-[#4A3F55]/75">
+                        <span>Expira: {new Date(inv.expiresAt).toLocaleDateString('es-MX')}</span>
+                        {inv.status === 'pending' && (
+                          <button
+                            type="button"
+                            onClick={() => handleRevokeInvitation(inv.id)}
+                            disabled={revokingInvitationId === inv.id}
+                            className="px-2.5 py-1 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 rounded-lg font-bold text-[11px] cursor-pointer disabled:opacity-50"
+                          >
+                            {revokingInvitationId === inv.id ? 'Revocando...' : 'Revocar'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Search & Filter Toolbar */}
@@ -2474,7 +2845,7 @@ export const AdminView: React.FC = () => {
                   onClick={() => setIsAddUserModalOpen(true)}
                   className="px-3.5 py-1.5 text-xs font-bold text-white bg-[#BF3A1B] hover:bg-[#a63014] rounded-xl cursor-pointer"
                 >
-                  + Agregar Usuario
+                  + Invitar Usuario
                 </button>
               </div>
             </div>
@@ -2556,28 +2927,7 @@ export const AdminView: React.FC = () => {
                       </div>
 
                       {/* Action buttons row */}
-                      <div className="pt-2 border-t border-[#493447]/10 flex flex-wrap items-center justify-between gap-2">
-                        <button
-                          type="button"
-                          onClick={() => handleSendInviteToUser(u)}
-                          disabled={sendingInviteUserId === u.id}
-                          className={`min-h-[38px] px-3 py-1.5 font-bold text-xs rounded-xl border transition-all cursor-pointer flex items-center gap-1.5 active:scale-95 ${
-                            invitedUserIds[u.id]
-                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                              : 'bg-[#FFF7EF] text-[#2D1B4E] border-[#493447]/15 hover:bg-[#FFD3BF]/40'
-                          }`}
-                          title="Enviar invitación para completar perfil"
-                        >
-                          {sendingInviteUserId === u.id ? (
-                            <div className="w-3.5 h-3.5 border-2 border-[#BF3A1B] border-t-transparent rounded-full animate-spin" />
-                          ) : invitedUserIds[u.id] ? (
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                          ) : (
-                            <Send className="w-3.5 h-3.5 text-[#BF3A1B]" />
-                          )}
-                          <span>{invitedUserIds[u.id] ? 'Invitación enviada' : 'Enviar invitación para completar perfil'}</span>
-                        </button>
-
+                      <div className="pt-2 border-t border-[#493447]/10 flex flex-wrap items-center justify-end gap-2">
                         <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
@@ -2603,7 +2953,7 @@ export const AdminView: React.FC = () => {
                             className="min-h-[38px] px-3 py-1.5 bg-white hover:bg-red-50 text-red-600 font-bold text-xs rounded-xl border border-red-200 transition-colors cursor-pointer flex items-center gap-1.5 active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
-                            <span>Eliminar</span>
+                            <span>Desactivar</span>
                           </button>
                         </div>
                       </div>
@@ -2685,34 +3035,6 @@ export const AdminView: React.FC = () => {
                           </td>
                           <td className="p-3.5 text-right">
                             <div className="flex items-center justify-end gap-1.5">
-                              {/* Send Profile Invite Button */}
-                              <button
-                                type="button"
-                                onClick={() => handleSendInviteToUser(u)}
-                                disabled={sendingInviteUserId === u.id}
-                                className={`min-h-[36px] px-2.5 py-1.5 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center gap-1.5 active:scale-95 border ${
-                                  invitedUserIds[u.id]
-                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
-                                    : 'bg-[#FFF7EF] text-[#2D1B4E] border-[#493447]/15 hover:bg-[#FFD3BF]/40 hover:border-[#BF3A1B]/30'
-                                }`}
-                                title={`Enviar invitación para completar perfil a ${u.name}`}
-                              >
-                                {sendingInviteUserId === u.id ? (
-                                  <div className="w-3.5 h-3.5 border-2 border-[#BF3A1B] border-t-transparent rounded-full animate-spin" />
-                                ) : invitedUserIds[u.id] ? (
-                                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                                ) : (
-                                  <Send className="w-3.5 h-3.5 text-[#BF3A1B]" />
-                                )}
-                                <span className="hidden xl:inline text-[11px]">
-                                  {sendingInviteUserId === u.id
-                                    ? 'Enviando...'
-                                    : invitedUserIds[u.id]
-                                    ? 'Invitación enviada'
-                                    : 'Enviar invitación'}
-                                </span>
-                              </button>
-
                               {/* Simulate / Impersonate User Button (Excluding Admin) */}
                               {u.id !== adminProfile.id && (
                                 <button
@@ -2745,7 +3067,7 @@ export const AdminView: React.FC = () => {
                                 <Pencil className="w-4 h-4" />
                               </button>
 
-                              {/* Delete Button */}
+                              {/* Deactivate Button */}
                               <button
                                 type="button"
                                 onClick={() => setUserToDelete(u)}
@@ -2754,7 +3076,7 @@ export const AdminView: React.FC = () => {
                                 title={
                                   u.id === 'user_admin_tania'
                                     ? 'Cuenta maestra de administración protegida'
-                                    : `Eliminar usuario ${u.name}`
+                                    : `Desactivar usuario ${u.name}`
                                 }
                               >
                                 <Trash2 className="w-4 h-4" />
@@ -3610,7 +3932,6 @@ export const AdminView: React.FC = () => {
           setUserToView(null);
           setUserToEdit(u);
         }}
-        onSendInvite={handleSendInviteToUser}
       />
 
       {/* Modal de Simulación / Modo Inspector para Administradora */}

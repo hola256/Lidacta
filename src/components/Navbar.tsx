@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { useLidacta } from '../context/LidactaContext';
+import { filterVisibleNotificationsForUi, useLidacta } from '../context/LidactaContext';
 import {
   Bell,
   Mail,
@@ -20,7 +20,6 @@ export const Navbar: React.FC = () => {
     currentUser,
     allUsers,
     switchUser,
-    setShowNewUserModal,
     notifications,
     unreadNotificationsCount,
     markNotificationsAsRead,
@@ -104,12 +103,19 @@ export const Navbar: React.FC = () => {
                   <span className="text-xs text-[#4A3F55]/70">Sistema y Correo</span>
                 </div>
                 <div className="max-h-80 overflow-y-auto divide-y divide-[#493447]/5">
-                  {notifications.length === 0 ? (
-                    <div className="p-4 text-center text-xs text-[#4A3F55]/70">
-                      No hay notificaciones recientes.
-                    </div>
-                  ) : (
-                    notifications.slice(0, 6).map((n) => (
+                  {(() => {
+                    const visibleNotifications = filterVisibleNotificationsForUi(
+                      notifications,
+                      currentUser
+                    );
+                    if (visibleNotifications.length === 0) {
+                      return (
+                        <div className="p-4 text-center text-xs text-[#4A3F55]/70">
+                          No hay notificaciones recientes.
+                        </div>
+                      );
+                    }
+                    return visibleNotifications.slice(0, 6).map((n) => (
                       <div
                         key={n.id}
                         onClick={() => {
@@ -136,8 +142,8 @@ export const Navbar: React.FC = () => {
                           </div>
                         )}
                       </div>
-                    ))
-                  )}
+                    ));
+                  })()}
                 </div>
               </div>
             )}
