@@ -1,43 +1,35 @@
-// Vercel Serverless Function for /api/admin & /api/admin/profile
+import {
+  applyLegacySafeCorsHeaders,
+  type LegacyHttpRequest,
+  type LegacyHttpResponse,
+} from './_db/legacyUserSecurity.js';
 
-let adminProfile = {
-  id: 'user_admin_tania',
-  name: 'Tania Padierna',
-  email: 'hola@lidacta.com',
-  whatsapp: '+52 55 1234 5678',
-  position: 'Creadora de la Plataforma & Coach Sr.',
-  companyName: 'Lidacta Platform',
-  area: 'Dirección de Producto y Mentoría',
-  updatedAt: new Date().toISOString(),
-};
+// Vercel Serverless Function for /api/admin & /api/admin/profile — permanently retired (410 GONE)
+export const maxDuration = 60;
 
-export const maxDuration = 60; // 60 segundos de timeout
+export const RETIRED_ADMIN_ENDPOINT_RESPONSE = {
+  statusCode: 410 as const,
+  error: 'ENDPOINT_GONE',
+  code: 'ENDPOINT_GONE',
+  message:
+    'El endpoint /api/admin fue retirado permanentemente por seguridad.',
+} as const;
 
-export default async function handler(req: any, res: any) {
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
+export default async function handler(
+  req: LegacyHttpRequest,
+  res: LegacyHttpResponse,
+  runtimeEnv?: NodeJS.ProcessEnv
+) {
+  applyLegacySafeCorsHeaders(req, res, 'OPTIONS', runtimeEnv ?? process.env);
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }
 
-  let body = req.body;
-  if (typeof body === 'string') {
-    try {
-      body = JSON.parse(body);
-    } catch {}
-  }
-
-  if (req.method === 'POST') {
-    adminProfile = {
-      ...adminProfile,
-      ...body,
-      updatedAt: new Date().toISOString(),
-    };
-    return res.status(200).json({ success: true, profile: adminProfile });
-  }
-
-  return res.status(200).json({ success: true, profile: adminProfile });
+  return res.status(RETIRED_ADMIN_ENDPOINT_RESPONSE.statusCode).json({
+    success: false,
+    error: RETIRED_ADMIN_ENDPOINT_RESPONSE.error,
+    code: RETIRED_ADMIN_ENDPOINT_RESPONSE.code,
+    message: RETIRED_ADMIN_ENDPOINT_RESPONSE.message,
+  });
 }

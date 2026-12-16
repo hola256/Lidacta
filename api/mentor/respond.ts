@@ -1,5 +1,14 @@
 // Self-contained skillsConsolidator subset to avoid ERR_MODULE_NOT_FOUND in Vercel Node ESM runtime.
 // Sincronizado exactamente con src/utils/skillsConsolidator.ts y src/types/lidacta.ts (sin modificarlos).
+import {
+  applyLegacySafeCorsHeaders,
+  requireLegacyAuthenticatedActor,
+  sendLegacySecurityError,
+  type LegacyHttpRequest,
+  type LegacyHttpResponse,
+} from '../_db/legacyUserSecurity.js';
+import { RbacPolicyError, requireRole } from '../_db/rbac.js';
+import type { DbActorContext, DbQueryExecutor } from '../_db/types.js';
 
 type SkillStatus = 'vigente' | 'precisada' | 'sustituida' | 'descartada';
 
@@ -4374,21 +4383,185 @@ function isValidStage7FinalFeedbackPayload(
 
 export const maxDuration = 60; // 60 segundos de timeout
 
-export default async function handler(req: any, res: any) {
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
-  res.setHeader(
-    'Access-Control-Allow-Headers',
-    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version'
-  );
+export const MENTOR_MAX_BODY_BYTES = 160 * 1024; // 160 KB máximo por solicitud
+export const MENTOR_MAX_MESSAGE_CHARS = 4000;
+export const MENTOR_MAX_HISTORY_TURNS = 60;
+export const MENTOR_RATE_LIMIT_MAX_REQUESTS = 20;
+export const MENTOR_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000; // 5 minutos
+const MENTOR_RATE_LIMIT_MAX_TRACKED_USERS = 5000;
+
+const mentorRateLimitBuckets = new Map<string, number[]>();
+
+export function resetMentorRateLimiterForTests(): void {
+  mentorRateLimitBuckets.clear();
+}
+
+export interface MentorRespondRuntimeDeps {
+  dbOverride?: DbQueryExecutor;
+  env?: NodeJS.ProcessEnv;
+  now?: Date;
+  fetchFn?: typeof fetch;
+  rateLimitMaxRequests?: number;
+  rateLimitWindowMs?: number;
+}
+
+function getRequestBodyByteSize(rawBody: unknown): number {
+  if (rawBody === null || rawBody === undefined) return 0;
+  if (typeof rawBody === 'string') {
+    return Buffer.byteLength(rawBody, 'utf8');
+  }
+  if (Buffer.isBuffer(rawBody)) {
+    return rawBody.byteLength;
+  }
+  try {
+    return Buffer.byteLength(JSON.stringify(rawBody), 'utf8');
+  } catch {
+    return MENTOR_MAX_BODY_BYTES + 1;
+  }
+}
+
+function validateMentorActorIdentityAndCompany(params: {
+  actor: DbActorContext;
+  body: Record<string, any>;
+}): void {
+  const { actor, body } = params;
+  // El rol admin conserva acceso al simulador QA (incluyendo QA_TEST_LEADER_PROFILE)
+  if (actor.role === 'admin') {
+    return;
+  }
+
+  const leaderProfile =
+    body?.leaderProfile && typeof body.leaderProfile === 'object' && !Array.isArray(body.leaderProfile)
+      ? body.leaderProfile
+      : null;
+  const companyContext =
+    body?.companyContext && typeof body.companyContext === 'object' && !Array.isArray(body.companyContext)
+      ? body.companyContext
+      : null;
+  const sessionData =
+    body?.sessionData && typeof body.sessionData === 'object' && !Array.isArray(body.sessionData)
+      ? body.sessionData
+      : null;
+
+  const leaderProfileId =
+    typeof leaderProfile?.id === 'string' ? leaderProfile.id.trim() : '';
+  const leaderProfileCompanyId =
+    typeof leaderProfile?.companyId === 'string' ? leaderProfile.companyId.trim() : '';
+  const companyContextId =
+    typeof companyContext?.id === 'string' ? companyContext.id.trim() : '';
+  const sessionLeaderId =
+    typeof sessionData?.leaderId === 'string' ? sessionData.leaderId.trim() : '';
+  const sessionCompanyId =
+    typeof sessionData?.companyId === 'string' ? sessionData.companyId.trim() : '';
+
+  if (!leaderProfileId || leaderProfileId !== actor.userId) {
+    throw new RbacPolicyError(
+      403,
+      'FORBIDDEN_IDENTITY_MISMATCH',
+      'El identificador del líder no coincide con la sesión autenticada.'
+    );
+  }
+
+  if (sessionLeaderId && sessionLeaderId !== actor.userId) {
+    throw new RbacPolicyError(
+      403,
+      'FORBIDDEN_IDENTITY_MISMATCH',
+      'La sesión de mentoría no pertenece al líder autenticado.'
+    );
+  }
+
+  if (!companyContextId || companyContextId !== actor.companyId) {
+    throw new RbacPolicyError(
+      403,
+      'FORBIDDEN_CROSS_COMPANY',
+      'La empresa del contexto no coincide con la empresa de la sesión autenticada.'
+    );
+  }
+
+  if (leaderProfileCompanyId && leaderProfileCompanyId !== actor.companyId) {
+    throw new RbacPolicyError(
+      403,
+      'FORBIDDEN_CROSS_COMPANY',
+      'La empresa del perfil del líder no coincide con la empresa autorizada.'
+    );
+  }
+
+  if (sessionCompanyId && sessionCompanyId !== actor.companyId) {
+    throw new RbacPolicyError(
+      403,
+      'FORBIDDEN_CROSS_COMPANY',
+      'La empresa de la sesión de mentoría no coincide con la empresa autorizada.'
+    );
+  }
+}
+
+function consumeMentorUserRateLimit(params: {
+  userId: string;
+  nowMs: number;
+  maxRequests: number;
+  windowMs: number;
+}): { allowed: boolean; retryAfterSeconds: number } {
+  const { userId, nowMs, maxRequests, windowMs } = params;
+  const cutoff = nowMs - windowMs;
+  const existing = mentorRateLimitBuckets.get(userId) ?? [];
+  const activeTimestamps = existing.filter((ts) => ts > cutoff);
+
+  if (activeTimestamps.length >= maxRequests) {
+    const oldestActive = activeTimestamps[0] ?? nowMs;
+    const retryAfterSeconds = Math.max(
+      1,
+      Math.ceil((oldestActive + windowMs - nowMs) / 1000)
+    );
+    mentorRateLimitBuckets.set(userId, activeTimestamps);
+    return { allowed: false, retryAfterSeconds };
+  }
+
+  if (
+    !mentorRateLimitBuckets.has(userId) &&
+    mentorRateLimitBuckets.size >= MENTOR_RATE_LIMIT_MAX_TRACKED_USERS
+  ) {
+    for (const [key, timestamps] of mentorRateLimitBuckets.entries()) {
+      if (!timestamps.some((ts) => ts > cutoff)) {
+        mentorRateLimitBuckets.delete(key);
+      }
+      if (mentorRateLimitBuckets.size < MENTOR_RATE_LIMIT_MAX_TRACKED_USERS) {
+        break;
+      }
+    }
+    if (mentorRateLimitBuckets.size >= MENTOR_RATE_LIMIT_MAX_TRACKED_USERS) {
+      const oldestKey = mentorRateLimitBuckets.keys().next().value;
+      if (oldestKey !== undefined) {
+        mentorRateLimitBuckets.delete(oldestKey);
+      }
+    }
+  }
+
+  activeTimestamps.push(nowMs);
+  mentorRateLimitBuckets.set(userId, activeTimestamps);
+  return { allowed: true, retryAfterSeconds: 0 };
+}
+
+export default async function handler(
+  req: LegacyHttpRequest & { [key: string]: any },
+  res: LegacyHttpResponse & { [key: string]: any },
+  runtimeDeps?: MentorRespondRuntimeDeps
+) {
+  const env = runtimeDeps?.env ?? process.env;
+  const now = runtimeDeps?.now ?? new Date();
+  const fetchImpl = runtimeDeps?.fetchFn ?? fetch;
+
+  applyLegacySafeCorsHeaders(req, res, 'POST,OPTIONS', env);
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }
 
   if (req.method !== 'POST') {
-    return res.status(405).json({ success: false, error: 'Method not allowed. Use POST.' });
+    return res.status(405).json({
+      success: false,
+      error: 'METHOD_NOT_ALLOWED',
+      message: 'Method not allowed. Use POST.',
+    });
   }
 
   let currentStageNum = 1;
@@ -4397,7 +4570,7 @@ export default async function handler(req: any, res: any) {
   let sessionData: any = null;
   let resolvedUserMessage = '';
   let resolvedHistory: any[] = [];
-  const requestStartTime = Date.now();
+  const requestStartTime = now.getTime();
   const requestTraceId =
     typeof globalThis.crypto?.randomUUID === 'function'
       ? globalThis.crypto.randomUUID()
@@ -4419,14 +4592,55 @@ export default async function handler(req: any, res: any) {
   };
 
   try {
-    let body = req.body;
+    const { actor } = await requireLegacyAuthenticatedActor({
+      req,
+      requireCsrf: true,
+      dbOverride: runtimeDeps?.dbOverride,
+      env,
+      now,
+    });
+    requireRole(actor, ['leader', 'admin']);
+
+    const rawContentLength = req.headers?.['content-length'];
+    const declaredBytes =
+      typeof rawContentLength === 'string'
+        ? Number(rawContentLength)
+        : Array.isArray(rawContentLength)
+        ? Number(rawContentLength[0])
+        : NaN;
+    if (Number.isFinite(declaredBytes) && declaredBytes > MENTOR_MAX_BODY_BYTES) {
+      return res.status(413).json({
+        success: false,
+        error: 'PAYLOAD_TOO_LARGE',
+        message: 'El tamaño de la solicitud excede el límite permitido.',
+      });
+    }
+
+    if (getRequestBodyByteSize(req.body) > MENTOR_MAX_BODY_BYTES) {
+      return res.status(413).json({
+        success: false,
+        error: 'PAYLOAD_TOO_LARGE',
+        message: 'El tamaño del cuerpo de la solicitud excede el límite permitido.',
+      });
+    }
+
+    let body: any = req.body;
     if (typeof body === 'string') {
       try {
         body = JSON.parse(body);
       } catch {
-        body = {};
+        return res.status(400).json({
+          success: false,
+          error: 'INVALID_JSON',
+          message: 'El cuerpo de la solicitud no es JSON válido.',
+        });
       }
     }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      body = {};
+    }
+
+    validateMentorActorIdentityAndCompany({ actor, body });
 
     const {
       caseId,
@@ -4441,12 +4655,21 @@ export default async function handler(req: any, res: any) {
       currentMessage,
       message,
       isPracticeMode,
-    } = body || {};
+    } = body;
+
+    const rawUserMessage = String(userMessage || currentMessage || message || '');
+    if (rawUserMessage.length > MENTOR_MAX_MESSAGE_CHARS) {
+      return res.status(400).json({
+        success: false,
+        error: 'MESSAGE_TOO_LONG',
+        message: `El mensaje excede el máximo permitido de ${MENTOR_MAX_MESSAGE_CHARS} caracteres.`,
+      });
+    }
 
     sessionData = body?.sessionData || null;
     currentStageNum = Number(stage || activeStage || body?.currentStage) || 1;
     leaderFirstName = (leaderProfile?.name || 'Líder').split(' ')[0];
-    resolvedUserMessage = (userMessage || currentMessage || message || '').trim();
+    resolvedUserMessage = rawUserMessage.trim();
     const targetCaseId = caseId || mentorshipId || sessionData?.id || '';
 
     const rawHistory = Array.isArray(conversationHistory)
@@ -4454,6 +4677,32 @@ export default async function handler(req: any, res: any) {
       : Array.isArray(history)
       ? history
       : [];
+
+    if (rawHistory.length > MENTOR_MAX_HISTORY_TURNS) {
+      return res.status(400).json({
+        success: false,
+        error: 'HISTORY_TOO_LONG',
+        message: `El historial excede el máximo permitido de ${MENTOR_MAX_HISTORY_TURNS} turnos.`,
+      });
+    }
+
+    const rateLimitCheck = consumeMentorUserRateLimit({
+      userId: actor.userId,
+      nowMs: now.getTime(),
+      maxRequests:
+        runtimeDeps?.rateLimitMaxRequests ?? MENTOR_RATE_LIMIT_MAX_REQUESTS,
+      windowMs: runtimeDeps?.rateLimitWindowMs ?? MENTOR_RATE_LIMIT_WINDOW_MS,
+    });
+    if (!rateLimitCheck.allowed) {
+      res.setHeader('Retry-After', String(rateLimitCheck.retryAfterSeconds));
+      return res.status(429).json({
+        success: false,
+        error: 'MENTOR_RATE_LIMIT_EXCEEDED',
+        code: 'MENTOR_RATE_LIMIT_EXCEEDED',
+        message:
+          'Has alcanzado el límite temporal de solicitudes al mentor. Espera unos minutos antes de continuar.',
+      });
+    }
 
     // STRICT CASE ISOLATION & TECHNICAL ERROR FILTERING:
     // Solo descartar mensajes que pertenezcan explícitamente a otro caso; conservar mensajes válidos sin caseId,
@@ -4638,11 +4887,11 @@ export default async function handler(req: any, res: any) {
     };
 
     const apiKey =
-      process.env.GEMINI_API_KEY ||
-      process.env.API_KEY ||
-      process.env.GOOGLE_API_KEY ||
-      process.env.VITE_GEMINI_API_KEY ||
-      process.env.NEXT_PUBLIC_GEMINI_API_KEY;
+      env.GEMINI_API_KEY ||
+      env.API_KEY ||
+      env.GOOGLE_API_KEY ||
+      env.VITE_GEMINI_API_KEY ||
+      env.NEXT_PUBLIC_GEMINI_API_KEY;
 
     usageRequestStats.stage = currentStageNum;
     usageRequestStats.historyTurns = resolvedHistory.length;
@@ -4962,7 +5211,7 @@ Genera tu respuesta como Lidacta para la Etapa ${currentStageNum} en formato JSO
       parts: [{ text: finalTurnPrompt }],
     });
 
-    const MODEL_NAME = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+    const MODEL_NAME = env.GEMINI_MODEL || 'gemini-3.8-flash';
     const FALLBACK_MODEL = 'gemini-3.1-flash-lite';
     const attemptQueue = [
       MODEL_NAME,
@@ -5040,7 +5289,7 @@ Genera tu respuesta como Lidacta para la Etapa ${currentStageNum} en formato JSO
 
       try {
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
-        const response = await fetch(url, {
+        const response = await fetchImpl(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal: controller.signal,
@@ -5726,7 +5975,10 @@ Genera tu respuesta como Lidacta para la Etapa ${currentStageNum} en formato JSO
       },
     });
   } catch (error: any) {
-    console.error('Error en mentor respond:', error);
+    if (sendLegacySecurityError(res, error)) {
+      return;
+    }
+    console.error('Error en mentor respond:', error?.message || 'Error desconocido');
     console.warn(
       `[Lidacta Usage] ${JSON.stringify({
         event: 'server_error',

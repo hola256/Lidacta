@@ -1195,6 +1195,27 @@ export interface ExecuteTransactionalStageTransitionParams {
   setIsSendingMessage?: (sending: boolean) => void;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  csrfToken?: string | null;
+}
+
+function postMentorRespondRequest(params: {
+  payload: Record<string, unknown>;
+  csrfToken?: string | null;
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+}): Promise<Response> {
+  const resolvedCsrfToken = params.csrfToken || readCsrfCookie();
+  const fetchFn = params.fetchImpl || fetch;
+  return fetchFn('/api/mentor/respond', {
+    method: 'POST',
+    credentials: 'include',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(resolvedCsrfToken ? { 'X-CSRF-Token': resolvedCsrfToken } : {}),
+    },
+    ...(params.signal ? { signal: params.signal } : {}),
+    body: JSON.stringify(params.payload),
+  });
 }
 
 const STAGE_NAMES_MAP: Record<StageNumber, string> = {
@@ -1258,6 +1279,7 @@ export async function executeTransactionalStageTransition({
   setIsSendingMessage = () => {},
   fetchImpl = fetch,
   timeoutMs = 65000,
+  csrfToken,
 }: ExecuteTransactionalStageTransitionParams): Promise<boolean> {
   const initialSession = getSessionById(activeCaseId);
   if (!initialSession) return false;
@@ -1369,11 +1391,11 @@ export async function executeTransactionalStageTransition({
 
     let response: Response;
     try {
-      response = await fetchImpl('/api/mentor/respond', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+      response = await postMentorRespondRequest({
+        fetchImpl,
+        csrfToken,
         signal: controller.signal,
-        body: JSON.stringify({
+        payload: {
           caseId: activeCaseId,
           mentorshipId: activeCaseId,
           stage: nextStage,
@@ -1392,7 +1414,7 @@ export async function executeTransactionalStageTransition({
             skillEntries: latestSession.skillEntries || [],
             identifiedSkills: latestSession.identifiedSkills || [],
           },
-        }),
+        },
       });
     } finally {
       clearTimeout(timeoutId);
@@ -3088,10 +3110,9 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     setIsSendingMessage(true);
     try {
-      const response = await fetch('/api/mentor/respond', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const response = await postMentorRespondRequest({
+        csrfToken: csrfTokenRef.current || readCsrfCookie(),
+        payload: {
           caseId: newSession.id,
           mentorshipId: newSession.id,
           stage,
@@ -3107,7 +3128,7 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
           identifiedSkills: newSession.identifiedSkills || [],
           skillEntries: newSession.skillEntries || [],
           sessionData: stripSessionMessagesForApi(newSession),
-        }),
+        },
       });
 
       const data = await response.json().catch(() => ({}));
@@ -3559,10 +3580,9 @@ El Equipo de Lidacta`;
     setCaseSending(newSessionId, true);
     setIsSendingMessage(true);
     try {
-      const response = await fetch('/api/mentor/respond', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const response = await postMentorRespondRequest({
+        csrfToken: csrfTokenRef.current || readCsrfCookie(),
+        payload: {
           caseId: newSessionId,
           mentorshipId: newSessionId,
           stage: initialStage,
@@ -3578,7 +3598,7 @@ El Equipo de Lidacta`;
           identifiedSkills: [],
           skillEntries: [],
           sessionData: stripSessionMessagesForApi(newSession),
-        }),
+        },
       });
 
       const data = await response.json().catch(() => ({}));
@@ -3842,10 +3862,9 @@ El Equipo de Lidacta`;
         )
       );
 
-      const response = await fetch('/api/mentor/respond', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const response = await postMentorRespondRequest({
+        csrfToken: csrfTokenRef.current || readCsrfCookie(),
+        payload: {
           caseId: currentCaseId,
           mentorshipId: currentCaseId,
           message: text,
@@ -3865,7 +3884,7 @@ El Equipo de Lidacta`;
             identifiedSkills: targetSession.identifiedSkills || [],
           },
           isPracticeMode: isPractice,
-        }),
+        },
       });
 
       const data = await response.json().catch(() => ({}));
@@ -4336,6 +4355,7 @@ El Equipo de Lidacta`;
       autoDetectAndLogResources,
       showToast,
       setIsSendingMessage,
+      csrfToken: csrfTokenRef.current || readCsrfCookie(),
     });
   };
 
@@ -4859,10 +4879,9 @@ El Equipo de Lidacta`;
     };
 
     try {
-      const response = await fetch('/api/mentor/respond', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const response = await postMentorRespondRequest({
+        csrfToken: csrfTokenRef.current || readCsrfCookie(),
+        payload: {
           caseId: currentCaseId,
           mentorshipId: currentCaseId,
           stage: 6,
@@ -4884,7 +4903,7 @@ El Equipo de Lidacta`;
             skillEntries: targetSession.skillEntries || [],
             identifiedSkills: targetSession.identifiedSkills || [],
           },
-        }),
+        },
       });
 
       const data = await response.json().catch(() => ({}));
