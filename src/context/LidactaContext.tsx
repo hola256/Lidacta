@@ -1842,6 +1842,7 @@ interface LidactaContextType {
     invitation?: InvitationItem;
     invitationToken?: string;
     invitationPath?: string;
+    invitationUrl?: string;
     message?: string;
   }>;
   revokeInvitationV2: (
@@ -5128,6 +5129,7 @@ El Equipo de Lidacta`;
     invitation?: InvitationItem;
     invitationToken?: string;
     invitationPath?: string;
+    invitationUrl?: string;
     message?: string;
   }> => {
     const res = await v2AdminService.createInvitation(payload);
@@ -5136,7 +5138,7 @@ El Equipo de Lidacta`;
       showToast(msg, 'error');
       return { success: false, message: msg };
     }
-    const { invitation, invitationToken, invitationPath } = res.data;
+    const { invitation, invitationToken, invitationPath, invitationUrl } = res.data;
     setInvitationsByCompany((prev) => ({
       ...prev,
       [payload.companyId]: [
@@ -5151,6 +5153,7 @@ El Equipo de Lidacta`;
       invitation,
       invitationToken,
       invitationPath,
+      invitationUrl,
     };
   };
 

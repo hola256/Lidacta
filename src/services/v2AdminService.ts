@@ -308,6 +308,7 @@ export const v2AdminService = {
       invitation: InvitationItem;
       invitationToken?: string;
       invitationPath?: string;
+      invitationUrl?: string;
     }>
   > {
     try {
@@ -338,6 +339,10 @@ export const v2AdminService = {
           invitation: json.invitation as InvitationItem,
           invitationToken: typeof json.invitationToken === 'string' ? json.invitationToken : undefined,
           invitationPath: typeof json.invitationPath === 'string' ? json.invitationPath : undefined,
+          invitationUrl:
+            typeof json.invitationUrl === 'string' && json.invitationUrl.trim()
+              ? json.invitationUrl.trim()
+              : undefined,
         },
       };
     } catch (err: any) {

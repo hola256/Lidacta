@@ -97,10 +97,12 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, com
         const invitePath =
           res.invitationPath ||
           (res.invitationToken ? `/?inviteToken=${encodeURIComponent(res.invitationToken)}` : '');
+        const resolvedUrl =
+          res.invitationUrl || (invitePath ? `${origin}${invitePath}` : '');
         setCreatedInvite({
           email: res.invitation.email,
           role: res.invitation.role,
-          inviteUrl: invitePath ? `${origin}${invitePath}` : '',
+          inviteUrl: resolvedUrl,
           token: res.invitationToken || '',
         });
       } else if (res.message) {

@@ -139,12 +139,83 @@ function parseJsonBody(rawBody: unknown): Record<string, unknown> {
   return {};
 }
 
+export class InvitationEnvironmentError extends Error {
+  public readonly statusCode = 500 as const;
+  public readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = 'InvitationEnvironmentError';
+    this.code = code;
+  }
+}
+
+export function resolveInvitationBaseUrl(
+  env: NodeJS.ProcessEnv = process.env
+): string | undefined {
+  const isStagingPreview =
+    env.VERCEL_ENV?.trim().toLowerCase() === 'preview' &&
+    env.VERCEL_GIT_COMMIT_REF?.trim() === 'staging';
+
+  if (!isStagingPreview) {
+    return undefined;
+  }
+
+  const raw = env.STAGING_PUBLIC_URL?.trim() || '';
+  if (!raw) {
+    throw new InvitationEnvironmentError(
+      'STAGING_PUBLIC_URL_NOT_CONFIGURED',
+      'No se puede generar el enlace de invitación en Staging porque STAGING_PUBLIC_URL no está configurada.'
+    );
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new InvitationEnvironmentError(
+      'STAGING_PUBLIC_URL_INVALID',
+      'No se puede generar el enlace de invitación en Staging porque STAGING_PUBLIC_URL no es una URL válida.'
+    );
+  }
+
+  if (
+    (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') ||
+    !parsed.hostname ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    throw new InvitationEnvironmentError(
+      'STAGING_PUBLIC_URL_INVALID',
+      'No se puede generar el enlace de invitación en Staging porque STAGING_PUBLIC_URL debe ser una URL base válida.'
+    );
+  }
+
+  const normalizedPath = parsed.pathname.replace(/\/+$/, '');
+  return `${parsed.origin}${normalizedPath}`;
+}
+
+export function buildV2InvitationUrl(
+  invitationPath: string,
+  env: NodeJS.ProcessEnv = process.env
+): string | undefined {
+  const baseUrl = resolveInvitationBaseUrl(env);
+  if (!baseUrl) return undefined;
+  const normalizedPath = invitationPath.startsWith('/')
+    ? invitationPath
+    : `/${invitationPath}`;
+  return `${baseUrl}${normalizedPath}`;
+}
+
 function sendErrorResponse(res: HttpHandlerResponse, error: unknown): void {
   if (
     error instanceof AuthPolicyError ||
     error instanceof QuotaPolicyError ||
     error instanceof ConsentPolicyError ||
     error instanceof InvitationPolicyError ||
+    error instanceof InvitationEnvironmentError ||
     error instanceof RbacPolicyError ||
     error instanceof PasswordPolicyError ||
     error instanceof DatabaseUnavailableError
@@ -699,6 +770,7 @@ export async function handleV2Invitations(
       verifyCsrfProtection(req);
       const created = await withSupabaseTransaction(async (tx) => {
         const { session } = await authenticateFromRequestTx(tx, req, now);
+        resolveInvitationBaseUrl();
         return createInvitationTx(tx, {
           actor: session.actor,
           companyId:
@@ -709,11 +781,15 @@ export async function handleV2Invitations(
         });
       }, dbOverride);
 
+      const invitationPath = `/?inviteToken=${encodeURIComponent(created.invitationToken)}`;
+      const invitationUrl = buildV2InvitationUrl(invitationPath);
+
       res.status(201).json({
         success: true,
         invitation: created.invitation,
         invitationToken: created.invitationToken,
-        invitationPath: `/?inviteToken=${encodeURIComponent(created.invitationToken)}`,
+        invitationPath,
+        ...(invitationUrl ? { invitationUrl } : {}),
       });
       return;
     }
