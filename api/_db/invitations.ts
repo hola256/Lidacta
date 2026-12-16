@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { Resend } from 'resend';
 import { generateOpaqueToken, normalizeEmail, sha256Hex } from './auth.js';
 import { hashPasswordArgon2id } from './password.js';
 import {
@@ -133,7 +134,7 @@ export async function createInvitationTx(
     role: UserRole;
     now?: Date;
   }
-): Promise<{ invitation: DbInvitation; invitationToken: string }> {
+): Promise<{ invitation: DbInvitation; invitationToken: string; companyName: string }> {
   const now = params.now ?? new Date();
   if (params.actor.role === 'leader') {
     throw new InvitationPolicyError(
@@ -266,7 +267,183 @@ export async function createInvitationTx(
   return {
     invitation: mapInvitationRow(insertRes.rows[0]),
     invitationToken,
+    companyName: company.name,
   };
+}
+
+export interface InvitationEmailSenderClient {
+  emails: {
+    send: (payload: {
+      from: string;
+      to: string[];
+      replyTo?: string;
+      subject: string;
+      html: string;
+      text: string;
+    }) => Promise<{ data?: { id?: string } | null; error?: { message?: string } | null }>;
+  };
+}
+
+export interface SendV2InvitationEmailResult {
+  emailSent: boolean;
+  emailId?: string;
+  emailErrorCode?: string;
+  emailError?: string;
+}
+
+function escapeHtml(raw: string): string {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function getInvitationRoleLabel(role: UserRole): string {
+  if (role === 'hr') return 'Recursos Humanos (RH)';
+  if (role === 'admin') return 'Administrador';
+  return 'Líder';
+}
+
+export async function sendV2InvitationEmail(params: {
+  invitationId: string;
+  toEmail: string;
+  role: UserRole;
+  companyName?: string;
+  activationUrl: string;
+  env?: NodeJS.ProcessEnv;
+  resendClient?: InvitationEmailSenderClient;
+}): Promise<SendV2InvitationEmailResult> {
+  const env = params.env ?? process.env;
+  const resendApiKey = env.RESEND_API_KEY?.trim();
+
+  if (!resendApiKey && !params.resendClient) {
+    console.warn(
+      `[V2 Invitations] RESEND_API_KEY no configurada; invitación ${params.invitationId} creada sin envío automático de correo.`
+    );
+    return {
+      emailSent: false,
+      emailErrorCode: 'RESEND_API_KEY_NOT_CONFIGURED',
+      emailError:
+        'No fue posible enviar el correo automático porque el servicio de correo no está configurado en este entorno.',
+    };
+  }
+
+  const fromEmail =
+    env.RESEND_FROM_EMAIL?.trim() || 'Lidacta <notificaciones@taniapadierna.com>';
+  const replyToEmail = env.RESEND_REPLY_TO?.trim() || 'hola@lidacta.com';
+  const toEmail = normalizeEmail(params.toEmail);
+  const roleLabel = getInvitationRoleLabel(params.role);
+  const companyLabel = params.companyName?.trim() || 'tu organización';
+  const subject = `Invitación a Lidacta — Activa tu cuenta (${roleLabel})`;
+
+  const textBody = [
+    `¡Hola!`,
+    ``,
+    `Has recibido una invitación para unirte a Lidacta como ${roleLabel} en ${companyLabel}.`,
+    ``,
+    `Para crear tu contraseña y activar tu cuenta, abre el siguiente enlace único:`,
+    `${params.activationUrl}`,
+    ``,
+    `Este enlace de activación es personal, de un solo uso y tiene una vigencia de ${INVITATION_TTL_DAYS} días.`,
+    ``,
+    `Si tienes dudas, responde a este correo o escribe a ${replyToEmail}.`,
+    ``,
+    `Equipo Lidacta`,
+  ].join('\n');
+
+  const safeCompany = escapeHtml(companyLabel);
+  const safeRole = escapeHtml(roleLabel);
+  const safeUrl = escapeHtml(params.activationUrl);
+  const safeReplyTo = escapeHtml(replyToEmail);
+
+  const htmlBody = `<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <title>${escapeHtml(subject)}</title>
+</head>
+<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #F8F6F4; margin: 0; padding: 24px; color: #2D1B4E;">
+  <table width="100%" cellpadding="0" cellspacing="0" style="max-width: 600px; margin: 0 auto; background: #FFFFFF; border-radius: 20px; overflow: hidden; border: 1px solid rgba(73, 52, 71, 0.15);">
+    <tr>
+      <td style="background-color: #2D1B4E; padding: 28px 32px;">
+        <span style="font-size: 24px; font-weight: 800; color: #FFFFFF;">Lidacta</span>
+        <span style="font-size: 11px; font-weight: 700; color: #F7B538; text-transform: uppercase; margin-left: 10px;">Invitación de Acceso</span>
+      </td>
+    </tr>
+    <tr>
+      <td style="padding: 32px;">
+        <p style="font-size: 16px; font-weight: 700; margin: 0 0 12px 0;">¡Te damos la bienvenida a Lidacta!</p>
+        <p style="font-size: 14px; line-height: 1.6; margin: 0 0 16px 0;">
+          Se ha generado una invitación para activar tu cuenta con el rol de <strong>${safeRole}</strong> en <strong>${safeCompany}</strong>.
+        </p>
+        <p style="margin: 24px 0;">
+          <a href="${safeUrl}" style="display: inline-block; background-color: #BF3A1B; color: #FFFFFF; text-decoration: none; font-weight: 700; font-size: 14px; padding: 12px 24px; border-radius: 12px;">
+            Crear contraseña y activar cuenta
+          </a>
+        </p>
+        <p style="font-size: 13px; color: #4A3F55; line-height: 1.5; margin: 0 0 14px 0;">
+          Este enlace es personal, de un solo uso y tiene una <strong>vigencia de ${INVITATION_TTL_DAYS} días</strong>.
+        </p>
+        <p style="font-size: 12px; color: #4A3F55; line-height: 1.5; word-break: break-all; margin: 0 0 16px 0;">
+          Si el botón no funciona, copia y pega este enlace en tu navegador:<br />
+          <a href="${safeUrl}" style="color: #BF3A1B;">${safeUrl}</a>
+        </p>
+        <p style="font-size: 12px; color: #4A3F55; margin: 0;">
+          ¿Necesitas ayuda? Escríbenos a ${safeReplyTo}.
+        </p>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+  try {
+    const client =
+      params.resendClient ??
+      (new Resend(resendApiKey!) as unknown as InvitationEmailSenderClient);
+    const resendRes = await client.emails.send({
+      from: fromEmail,
+      to: [toEmail],
+      replyTo: replyToEmail,
+      subject,
+      html: htmlBody,
+      text: textBody,
+    });
+
+    const emailId =
+      typeof resendRes?.data?.id === 'string' && resendRes.data.id.trim()
+        ? resendRes.data.id.trim()
+        : undefined;
+
+    if (emailId && !resendRes?.error) {
+      return {
+        emailSent: true,
+        emailId,
+      };
+    }
+
+    console.error(
+      `[V2 Invitations] Resend no confirmó el envío para la invitación ${params.invitationId}.`
+    );
+    return {
+      emailSent: false,
+      emailErrorCode: 'RESEND_SEND_FAILED',
+      emailError:
+        'No fue posible enviar el correo de invitación mediante el proveedor de correo.',
+    };
+  } catch {
+    console.error(
+      `[V2 Invitations] Error inesperado enviando correo para la invitación ${params.invitationId}.`
+    );
+    return {
+      emailSent: false,
+      emailErrorCode: 'RESEND_SEND_FAILED',
+      emailError:
+        'No fue posible enviar el correo de invitación mediante el proveedor de correo.',
+    };
+  }
 }
 
 /**

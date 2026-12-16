@@ -31,6 +31,8 @@ import {
   createInvitationTx,
   InvitationPolicyError,
   revokeInvitationTx,
+  sendV2InvitationEmail,
+  type InvitationEmailSenderClient,
 } from './invitations.js';
 import {
   createCompanyTx,
@@ -207,6 +209,65 @@ export function buildV2InvitationUrl(
     ? invitationPath
     : `/${invitationPath}`;
   return `${baseUrl}${normalizedPath}`;
+}
+
+function extractValidHttpOrigin(rawUrl: string | undefined): string | undefined {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
+    if (!parsed.hostname) return undefined;
+    return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return undefined;
+  }
+}
+
+export function resolveInvitationEmailActivationUrl(
+  req: HttpHandlerRequest,
+  invitationPath: string,
+  stagingInvitationUrl?: string,
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  if (stagingInvitationUrl) {
+    return stagingInvitationUrl;
+  }
+
+  const normalizedPath = invitationPath.startsWith('/')
+    ? invitationPath
+    : `/${invitationPath}`;
+
+  const originHeader = extractValidHttpOrigin(
+    getHeaderValue(req.headers, 'origin')
+  );
+  if (originHeader) {
+    return `${originHeader}${normalizedPath}`;
+  }
+
+  const forwardedHost = getHeaderValue(req.headers, 'x-forwarded-host');
+  const host = forwardedHost || getHeaderValue(req.headers, 'host');
+  const protoHeader = getHeaderValue(req.headers, 'x-forwarded-proto');
+  if (host) {
+    const cleanHost = host.split(',')[0].trim();
+    if (cleanHost) {
+      const proto =
+        protoHeader?.split(',')[0].trim() ||
+        (cleanHost.startsWith('localhost') || cleanHost.startsWith('127.0.0.1')
+          ? 'http'
+          : 'https');
+      return `${proto}://${cleanHost}${normalizedPath}`;
+    }
+  }
+
+  const envOrigin =
+    extractValidHttpOrigin(env.APP_URL) ||
+    extractValidHttpOrigin(env.APP_ORIGIN?.split(',')[0]);
+  if (envOrigin) {
+    return `${envOrigin}${normalizedPath}`;
+  }
+
+  return normalizedPath;
 }
 
 function sendErrorResponse(res: HttpHandlerResponse, error: unknown): void {
@@ -693,7 +754,11 @@ export async function handleV2Invitations(
   req: HttpHandlerRequest,
   res: HttpHandlerResponse,
   dbOverride?: DbQueryExecutor,
-  now: Date = new Date()
+  now: Date = new Date(),
+  deps?: {
+    env?: NodeJS.ProcessEnv;
+    resendClient?: InvitationEmailSenderClient;
+  }
 ): Promise<void> {
   applySafeCorsHeaders(req, res, 'GET,POST,DELETE,OPTIONS');
   if (req.method === 'OPTIONS') {
@@ -768,9 +833,10 @@ export async function handleV2Invitations(
 
     if (req.method === 'POST') {
       verifyCsrfProtection(req);
+      const activeEnv = deps?.env ?? process.env;
       const created = await withSupabaseTransaction(async (tx) => {
         const { session } = await authenticateFromRequestTx(tx, req, now);
-        resolveInvitationBaseUrl();
+        resolveInvitationBaseUrl(activeEnv);
         return createInvitationTx(tx, {
           actor: session.actor,
           companyId:
@@ -782,7 +848,23 @@ export async function handleV2Invitations(
       }, dbOverride);
 
       const invitationPath = `/?inviteToken=${encodeURIComponent(created.invitationToken)}`;
-      const invitationUrl = buildV2InvitationUrl(invitationPath);
+      const invitationUrl = buildV2InvitationUrl(invitationPath, activeEnv);
+      const activationUrl = resolveInvitationEmailActivationUrl(
+        req,
+        invitationPath,
+        invitationUrl,
+        activeEnv
+      );
+
+      const emailResult = await sendV2InvitationEmail({
+        invitationId: created.invitation.id,
+        toEmail: created.invitation.email,
+        role: created.invitation.role,
+        companyName: created.companyName,
+        activationUrl,
+        env: activeEnv,
+        resendClient: deps?.resendClient,
+      });
 
       res.status(201).json({
         success: true,
@@ -790,6 +872,12 @@ export async function handleV2Invitations(
         invitationToken: created.invitationToken,
         invitationPath,
         ...(invitationUrl ? { invitationUrl } : {}),
+        emailSent: emailResult.emailSent,
+        ...(emailResult.emailId ? { emailId: emailResult.emailId } : {}),
+        ...(emailResult.emailErrorCode
+          ? { emailErrorCode: emailResult.emailErrorCode }
+          : {}),
+        ...(emailResult.emailError ? { emailError: emailResult.emailError } : {}),
       });
       return;
     }

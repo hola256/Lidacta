@@ -309,6 +309,10 @@ export const v2AdminService = {
       invitationToken?: string;
       invitationPath?: string;
       invitationUrl?: string;
+      emailSent: boolean;
+      emailId?: string;
+      emailErrorCode?: string;
+      emailError?: string;
     }>
   > {
     try {
@@ -342,6 +346,19 @@ export const v2AdminService = {
           invitationUrl:
             typeof json.invitationUrl === 'string' && json.invitationUrl.trim()
               ? json.invitationUrl.trim()
+              : undefined,
+          emailSent: json.emailSent === true,
+          emailId:
+            typeof json.emailId === 'string' && json.emailId.trim()
+              ? json.emailId.trim()
+              : undefined,
+          emailErrorCode:
+            typeof json.emailErrorCode === 'string' && json.emailErrorCode.trim()
+              ? json.emailErrorCode.trim()
+              : undefined,
+          emailError:
+            typeof json.emailError === 'string' && json.emailError.trim()
+              ? json.emailError.trim()
               : undefined,
         },
       };

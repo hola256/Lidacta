@@ -1843,6 +1843,10 @@ interface LidactaContextType {
     invitationToken?: string;
     invitationPath?: string;
     invitationUrl?: string;
+    emailSent?: boolean;
+    emailId?: string;
+    emailErrorCode?: string;
+    emailError?: string;
     message?: string;
   }>;
   revokeInvitationV2: (
@@ -5130,6 +5134,10 @@ El Equipo de Lidacta`;
     invitationToken?: string;
     invitationPath?: string;
     invitationUrl?: string;
+    emailSent?: boolean;
+    emailId?: string;
+    emailErrorCode?: string;
+    emailError?: string;
     message?: string;
   }> => {
     const res = await v2AdminService.createInvitation(payload);
@@ -5138,7 +5146,16 @@ El Equipo de Lidacta`;
       showToast(msg, 'error');
       return { success: false, message: msg };
     }
-    const { invitation, invitationToken, invitationPath, invitationUrl } = res.data;
+    const {
+      invitation,
+      invitationToken,
+      invitationPath,
+      invitationUrl,
+      emailSent,
+      emailId,
+      emailErrorCode,
+      emailError,
+    } = res.data;
     setInvitationsByCompany((prev) => ({
       ...prev,
       [payload.companyId]: [
@@ -5147,13 +5164,24 @@ El Equipo de Lidacta`;
       ],
     }));
     void fetchCompanySeatUsage(payload.companyId);
-    showToast(`Invitación generada para ${invitation.email}`, 'success');
+    if (emailSent) {
+      showToast(`Invitación creada y correo enviado a ${invitation.email}`, 'success');
+    } else {
+      showToast(
+        `Invitación creada para ${invitation.email}, pero no fue posible enviar el correo. Comparte el enlace manualmente.`,
+        'warning'
+      );
+    }
     return {
       success: true,
       invitation,
       invitationToken,
       invitationPath,
       invitationUrl,
+      emailSent,
+      emailId,
+      emailErrorCode,
+      emailError,
     };
   };
 

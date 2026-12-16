@@ -42,6 +42,10 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, com
     role: 'leader' | 'hr';
     inviteUrl: string;
     token: string;
+    emailSent: boolean;
+    emailId?: string;
+    emailErrorCode?: string;
+    emailError?: string;
   } | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
 
@@ -104,6 +108,10 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, com
           role: res.invitation.role,
           inviteUrl: resolvedUrl,
           token: res.invitationToken || '',
+          emailSent: res.emailSent === true,
+          emailId: res.emailId,
+          emailErrorCode: res.emailErrorCode,
+          emailError: res.emailError,
         });
       } else if (res.message) {
         setValidationError(res.message);
@@ -160,11 +168,33 @@ export const AddUserModal: React.FC<AddUserModalProps> = ({ isOpen, onClose, com
 
         {createdInvite ? (
           <div className="space-y-4 text-xs animate-in fade-in">
-            <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl space-y-2">
+            <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl space-y-2.5">
               <div className="flex items-center gap-2 font-bold text-emerald-900">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                 <span>Invitación generada para {createdInvite.email}</span>
               </div>
+
+              {createdInvite.emailSent ? (
+                <div className="p-2.5 bg-white/80 border border-emerald-200 rounded-lg flex items-start gap-2 text-[11px] text-emerald-900">
+                  <Mail className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  <span>
+                    Correo de invitación enviado correctamente a <strong>{createdInvite.email}</strong>.
+                  </span>
+                </div>
+              ) : (
+                <div className="p-2.5 bg-amber-50 border border-amber-300 rounded-lg flex items-start gap-2 text-[11px] text-amber-950">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <p className="font-semibold">
+                      No fue posible enviar el correo automático a {createdInvite.email}; el enlace sigue disponible abajo para copiarlo.
+                    </p>
+                    {createdInvite.emailError && (
+                      <p className="text-[10px] text-amber-900/80">{safeString(createdInvite.emailError)}</p>
+                    )}
+                  </div>
+                </div>
+              )}
+
               <p className="text-[11px] text-emerald-800">
                 Comparte este enlace único para que el usuario ({createdInvite.role === 'hr' ? 'RH' : 'Líder'}) cree su contraseña y active su cuenta:
               </p>

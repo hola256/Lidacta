@@ -8,6 +8,7 @@ import {
   handleV2Invitations,
   resolveInvitationBaseUrl,
 } from '../api/_db/httpHandlers';
+import type { InvitationEmailSenderClient } from '../api/_db/invitations';
 import { CSRF_COOKIE_NAME, SESSION_COOKIE_NAME, sha256Hex } from '../api/_db/auth';
 import type { DbQueryExecutor, DbQueryResult } from '../api/_db/types';
 import { v2AdminService } from '../src/services/v2AdminService';
@@ -136,7 +137,8 @@ function createInvitationTestDb() {
 
 async function withMockedInvitationServer(
   db: DbQueryExecutor,
-  run: (baseUrl: string) => Promise<void>
+  run: (baseUrl: string) => Promise<void>,
+  options?: { resendClient?: InvitationEmailSenderClient }
 ) {
   const app = express();
   app.use(express.json());
@@ -161,7 +163,9 @@ async function withMockedInvitationServer(
           res.setHeader(name, value);
         },
       },
-      db
+      db,
+      new Date(),
+      options?.resendClient ? { resendClient: options.resendClient } : undefined
     );
   });
 
@@ -451,17 +455,269 @@ test('6. URL de Staging inválida se rechaza de forma controlada sin crear invit
   });
 });
 
-test('7. AddUserModal y contexto propagan invitationUrl exacto y muestran/copian la misma URL', () => {
+test('7. AddUserModal y contexto propagan invitationUrl y estado emailSent/emailError distinguiendo éxito y fallo', () => {
   const modalsSrc = fs.readFileSync('src/components/UserManagementModals.tsx', 'utf-8');
   const contextSrc = fs.readFileSync('src/context/LidactaContext.tsx', 'utf-8');
   const serviceSrc = fs.readFileSync('src/services/v2AdminService.ts', 'utf-8');
 
   assert.ok(serviceSrc.includes('invitationUrl?: string;'));
-  assert.ok(contextSrc.includes('const { invitation, invitationToken, invitationPath, invitationUrl } = res.data;'));
+  assert.ok(serviceSrc.includes('emailSent: json.emailSent === true'));
+  assert.ok(contextSrc.includes('emailSent,'));
+  assert.ok(contextSrc.includes('emailErrorCode,'));
   assert.ok(contextSrc.includes('invitationUrl,'));
   assert.ok(
     modalsSrc.includes('res.invitationUrl || (invitePath ? `${origin}${invitePath}` : \'\')')
   );
+  assert.ok(modalsSrc.includes('createdInvite.emailSent ?'));
+  assert.ok(modalsSrc.includes('Correo de invitación enviado correctamente'));
+  assert.ok(
+    modalsSrc.includes(
+      'No fue posible enviar el correo automático a {createdInvite.email}; el enlace sigue disponible abajo para copiarlo.'
+    )
+  );
   assert.ok(modalsSrc.includes('value={createdInvite.inviteUrl}'));
   assert.ok(modalsSrc.includes('navigator.clipboard.writeText(createdInvite.inviteUrl)'));
 });
+
+test('8. Invitación creada y correo enviado correctamente en Staging con Resend (vigencia 30 días, enlace estable, sin filtrar secretos)', async () => {
+  const db = createInvitationTestDb();
+  const originalFetch = globalThis.fetch;
+  const prevApiBaseUrl = process.env.API_BASE_URL;
+  const prevDoc = (globalThis as any).document;
+  const sentPayloads: Array<{
+    from: string;
+    to: string[];
+    replyTo?: string;
+    subject: string;
+    html: string;
+    text: string;
+  }> = [];
+
+  const mockResend: InvitationEmailSenderClient = {
+    emails: {
+      async send(payload) {
+        sentPayloads.push(payload);
+        return { data: { id: 're_invite_staging_123' }, error: null };
+      },
+    },
+  };
+
+  await withMockedInvitationServer(
+    db.executor,
+    async (baseUrl) => {
+      process.env.API_BASE_URL = baseUrl;
+      (globalThis as any).document = {
+        cookie: `${CSRF_COOKIE_NAME}=${db.csrfToken}`,
+      };
+      globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+        const headers = new Headers(init?.headers || {});
+        headers.set('Origin', baseUrl);
+        headers.set(
+          'Cookie',
+          `${SESSION_COOKIE_NAME}=${db.sessionToken}; ${CSRF_COOKIE_NAME}=${db.csrfToken}`
+        );
+        return originalFetch(input, { ...init, headers });
+      };
+
+      try {
+        await withEnv(
+          {
+            VERCEL_ENV: 'preview',
+            VERCEL_GIT_COMMIT_REF: 'staging',
+            STAGING_PUBLIC_URL: 'https://lidacta-git-staging-hola-6114.vercel.app',
+            RESEND_API_KEY: 're_test_secret_key_never_leak',
+            RESEND_FROM_EMAIL: undefined,
+            RESEND_REPLY_TO: undefined,
+          },
+          async () => {
+            const res = await v2AdminService.createInvitation({
+              companyId: 'company_empresa1_qa',
+              email: 'QA.Invitada@Empresa1QA.com',
+              role: 'hr',
+            });
+
+            assert.equal(res.success, true);
+            assert.equal(res.statusCode, 201);
+            assert.equal(res.data?.emailSent, true);
+            assert.equal(res.data?.emailId, 're_invite_staging_123');
+            assert.equal(res.data?.emailError, undefined);
+            assert.ok(
+              res.data?.invitationUrl?.startsWith(
+                'https://lidacta-git-staging-hola-6114.vercel.app/?inviteToken='
+              )
+            );
+            assert.equal(db.getInsertCount(), 1);
+            assert.equal(sentPayloads.length, 1);
+
+            const mail = sentPayloads[0];
+            assert.deepEqual(mail.to, ['qa.invitada@empresa1qa.com']);
+            assert.equal(mail.from, 'Lidacta <notificaciones@taniapadierna.com>');
+            assert.equal(mail.replyTo, 'hola@lidacta.com');
+            assert.ok(mail.subject.includes('Lidacta'));
+            assert.ok(mail.html.includes(res.data!.invitationUrl!));
+            assert.ok(mail.text.includes(res.data!.invitationUrl!));
+            assert.ok(mail.html.includes('30 días'));
+            assert.ok(mail.text.includes('30 días'));
+          }
+        );
+      } finally {
+        globalThis.fetch = originalFetch;
+        if (prevApiBaseUrl !== undefined) process.env.API_BASE_URL = prevApiBaseUrl;
+        else delete process.env.API_BASE_URL;
+        (globalThis as any).document = prevDoc;
+      }
+    },
+    { resendClient: mockResend }
+  );
+});
+
+test('9. Invitación creada sin RESEND_API_KEY devuelve emailSent=false, conserva la invitación y mantiene enlace copiable', async () => {
+  const db = createInvitationTestDb();
+  const originalFetch = globalThis.fetch;
+  const prevApiBaseUrl = process.env.API_BASE_URL;
+  const prevDoc = (globalThis as any).document;
+
+  await withMockedInvitationServer(db.executor, async (baseUrl) => {
+    process.env.API_BASE_URL = baseUrl;
+    (globalThis as any).document = {
+      cookie: `${CSRF_COOKIE_NAME}=${db.csrfToken}`,
+    };
+    globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers || {});
+      headers.set('Origin', baseUrl);
+      headers.set(
+        'Cookie',
+        `${SESSION_COOKIE_NAME}=${db.sessionToken}; ${CSRF_COOKIE_NAME}=${db.csrfToken}`
+      );
+      return originalFetch(input, { ...init, headers });
+    };
+
+    try {
+      await withEnv(
+        {
+          VERCEL_ENV: 'preview',
+          VERCEL_GIT_COMMIT_REF: 'staging',
+          STAGING_PUBLIC_URL: 'https://lidacta-git-staging-hola-6114.vercel.app',
+          RESEND_API_KEY: undefined,
+        },
+        async () => {
+          const res = await v2AdminService.createInvitation({
+            companyId: 'company_empresa1_qa',
+            email: 'sin.key@empresa1qa.com',
+            role: 'leader',
+          });
+
+          assert.equal(res.success, true);
+          assert.equal(res.statusCode, 201);
+          assert.equal(res.data?.emailSent, false);
+          assert.equal(res.data?.emailId, undefined);
+          assert.equal(res.data?.emailErrorCode, 'RESEND_API_KEY_NOT_CONFIGURED');
+          assert.ok(res.data?.emailError);
+          assert.ok(
+            res.data?.invitationUrl?.startsWith(
+              'https://lidacta-git-staging-hola-6114.vercel.app/?inviteToken='
+            )
+          );
+          assert.ok(res.data?.invitationToken);
+          assert.equal(db.getInsertCount(), 1);
+        }
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (prevApiBaseUrl !== undefined) process.env.API_BASE_URL = prevApiBaseUrl;
+      else delete process.env.API_BASE_URL;
+      (globalThis as any).document = prevDoc;
+    }
+  });
+});
+
+test('10. Invitación creada cuando Resend devuelve error devuelve emailSent=false sin revertir invitación ni filtrar secretos', async () => {
+  const db = createInvitationTestDb();
+  const originalFetch = globalThis.fetch;
+  const prevApiBaseUrl = process.env.API_BASE_URL;
+  const prevDoc = (globalThis as any).document;
+  const secretKey = 're_secret_should_not_appear';
+  const loggedLines: string[] = [];
+  const origConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    loggedLines.push(args.map((a) => String(a)).join(' '));
+  };
+
+  const failingResend: InvitationEmailSenderClient = {
+    emails: {
+      async send() {
+        return {
+          data: null,
+          error: { message: `Invalid key ${secretKey}` },
+        };
+      },
+    },
+  };
+
+  await withMockedInvitationServer(
+    db.executor,
+    async (baseUrl) => {
+      process.env.API_BASE_URL = baseUrl;
+      (globalThis as any).document = {
+        cookie: `${CSRF_COOKIE_NAME}=${db.csrfToken}`,
+      };
+      globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+        const headers = new Headers(init?.headers || {});
+        headers.set('Origin', baseUrl);
+        headers.set(
+          'Cookie',
+          `${SESSION_COOKIE_NAME}=${db.sessionToken}; ${CSRF_COOKIE_NAME}=${db.csrfToken}`
+        );
+        return originalFetch(input, { ...init, headers });
+      };
+
+      try {
+        await withEnv(
+          {
+            VERCEL_ENV: 'preview',
+            VERCEL_GIT_COMMIT_REF: 'staging',
+            STAGING_PUBLIC_URL: 'https://lidacta-git-staging-hola-6114.vercel.app',
+            RESEND_API_KEY: secretKey,
+          },
+          async () => {
+            const res = await v2AdminService.createInvitation({
+              companyId: 'company_empresa1_qa',
+              email: 'resend.error@empresa1qa.com',
+              role: 'leader',
+            });
+
+            assert.equal(res.success, true);
+            assert.equal(res.statusCode, 201);
+            assert.equal(res.data?.emailSent, false);
+            assert.equal(res.data?.emailId, undefined);
+            assert.equal(res.data?.emailErrorCode, 'RESEND_SEND_FAILED');
+            assert.ok(res.data?.emailError);
+            assert.equal(res.data?.emailError?.includes(secretKey), false);
+            assert.equal(
+              res.data?.emailError?.includes(res.data!.invitationToken!),
+              false
+            );
+            assert.ok(
+              res.data?.invitationUrl?.startsWith(
+                'https://lidacta-git-staging-hola-6114.vercel.app/?inviteToken='
+              )
+            );
+            assert.equal(db.getInsertCount(), 1);
+            for (const line of loggedLines) {
+              assert.equal(line.includes(secretKey), false);
+              assert.equal(line.includes(res.data!.invitationToken!), false);
+            }
+          }
+        );
+      } finally {
+        console.error = origConsoleError;
+        globalThis.fetch = originalFetch;
+        if (prevApiBaseUrl !== undefined) process.env.API_BASE_URL = prevApiBaseUrl;
+        else delete process.env.API_BASE_URL;
+        (globalThis as any).document = prevDoc;
+      }
+    },
+    { resendClient: failingResend }
+  );
+});
+
