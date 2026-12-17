@@ -35,6 +35,12 @@ import {
   type InvitationEmailSenderClient,
 } from './invitations.js';
 import {
+  dispatchHrWelcomeEmail,
+  retryHrWelcomeEmailForUser,
+  type HrWelcomeEmailEventRecord,
+  type HrWelcomeEmailSenderClient,
+} from './hrWelcomeEmail.js';
+import {
   createCompanyTx,
   listCompaniesForActorTx,
   updateCompanyContextTx,
@@ -631,7 +637,11 @@ export async function handleV2Users(
   req: HttpHandlerRequest,
   res: HttpHandlerResponse,
   dbOverride?: DbQueryExecutor,
-  now: Date = new Date()
+  now: Date = new Date(),
+  deps?: {
+    env?: NodeJS.ProcessEnv;
+    resendClient?: HrWelcomeEmailSenderClient;
+  }
 ): Promise<void> {
   applySafeCorsHeaders(req, res, 'GET,POST,PUT,PATCH,OPTIONS');
   if (req.method === 'OPTIONS') {
@@ -651,7 +661,7 @@ export async function handleV2Users(
         return listUsersForActorTx(tx, session.actor, requestedCompanyId, {
           includeDetails,
         });
-      }, dbOverride);
+      }, dbOverride, deps?.env);
 
       res.status(200).json({ success: true, users });
       return;
@@ -662,12 +672,19 @@ export async function handleV2Users(
       action === 'complete-profile'
     ) {
       verifyCsrfProtection(req);
+      const outboxCapture: { event: HrWelcomeEmailEventRecord | null } = {
+        event: null,
+      };
       const updatedUser = await withSupabaseTransaction(async (tx) => {
         const { session } = await authenticateFromRequestTx(tx, req, now);
         return updateUserProfileTx(tx, {
           actor: session.actor,
           targetUserId: session.actor.userId,
           markProfileCompleted: true,
+          enqueueHrWelcomeIfFirstCompletion: true,
+          onHrWelcomeEmailEnqueued: (event) => {
+            outboxCapture.event = event;
+          },
           updates: {
             name: body.name,
             position: body.position,
@@ -679,9 +696,92 @@ export async function handleV2Users(
           },
           now,
         });
-      }, dbOverride);
+      }, dbOverride, deps?.env);
+
+      if (outboxCapture.event) {
+        const eventToDispatch = outboxCapture.event;
+        try {
+          await dispatchHrWelcomeEmail({
+            eventId: eventToDispatch.id,
+            requestHeaders: req.headers,
+            dbOverride,
+            env: deps?.env,
+            resendClient: deps?.resendClient,
+            now,
+          });
+        } catch (dispatchErr) {
+          console.error(
+            `[V2 Users] Error inesperado despachando bienvenida RH para evento ${eventToDispatch.id}:`,
+            dispatchErr instanceof Error ? dispatchErr.message : 'UNKNOWN_ERROR'
+          );
+        }
+      }
 
       res.status(200).json({ success: true, user: updatedUser });
+      return;
+    }
+
+    if (req.method === 'POST' && action === 'retry-hr-welcome') {
+      verifyCsrfProtection(req, deps?.env);
+      await withSupabaseTransaction(async (tx) => {
+        const { session } = await authenticateFromRequestTx(tx, req, now);
+        requireRole(session.actor, ['admin']);
+      }, dbOverride, deps?.env);
+
+      const rawUserId =
+        typeof body.userId === 'string'
+          ? body.userId
+          : getQueryParam(req, 'userId') ?? getQueryParam(req, 'id') ?? '';
+      const targetUserId = rawUserId.trim();
+      if (!targetUserId) {
+        res.status(400).json({
+          success: false,
+          error: 'USER_ID_REQUIRED',
+          message:
+            'Debes indicar el ID del usuario para reintentar su correo de bienvenida.',
+        });
+        return;
+      }
+
+      const retryResult = await retryHrWelcomeEmailForUser({
+        userId: targetUserId,
+        requestHeaders: req.headers,
+        dbOverride,
+        env: deps?.env,
+        resendClient: deps?.resendClient,
+        now,
+      });
+
+      if (retryResult.errorCode === 'HR_WELCOME_EVENT_NOT_FOUND') {
+        res.status(404).json({
+          success: false,
+          error: retryResult.errorCode,
+          message: retryResult.errorMessage,
+        });
+        return;
+      }
+
+      if (
+        retryResult.errorCode === 'HR_WELCOME_MAX_ATTEMPTS_EXCEEDED' ||
+        retryResult.errorCode === 'HR_WELCOME_DISPATCH_IN_PROGRESS' ||
+        retryResult.errorCode === 'HR_WELCOME_MANUAL_REVIEW_REQUIRED'
+      ) {
+        res.status(409).json({
+          success: false,
+          error: retryResult.errorCode,
+          message: retryResult.errorMessage,
+          ...(retryResult.requiresManualReview
+            ? { requiresManualReview: true }
+            : {}),
+          result: retryResult,
+        });
+        return;
+      }
+
+      res.status(200).json({
+        success: true,
+        result: retryResult,
+      });
       return;
     }
 
@@ -757,7 +857,8 @@ export async function handleV2Invitations(
   now: Date = new Date(),
   deps?: {
     env?: NodeJS.ProcessEnv;
-    resendClient?: InvitationEmailSenderClient;
+    resendClient?: InvitationEmailSenderClient | HrWelcomeEmailSenderClient;
+    welcomeResendClient?: HrWelcomeEmailSenderClient;
   }
 ): Promise<void> {
   applySafeCorsHeaders(req, res, 'GET,POST,DELETE,OPTIONS');
@@ -812,16 +913,45 @@ export async function handleV2Invitations(
 
     if (req.method === 'POST' && action === 'accept') {
       verifyRequestOrigin(req);
+      const outboxCapture: { event: HrWelcomeEmailEventRecord | null } = {
+        event: null,
+      };
       const accepted = await withSupabaseTransaction(
         (tx) =>
           acceptInvitationTx(tx, {
             token: String(body.token || ''),
             name: String(body.name || ''),
             password: String(body.password || ''),
+            enqueueAdminWelcome: true,
+            onWelcomeEmailEnqueued: (event) => {
+              outboxCapture.event = event;
+            },
             now,
           }),
-        dbOverride
+        dbOverride,
+        deps?.env
       );
+
+      if (outboxCapture.event) {
+        const eventToDispatch = outboxCapture.event;
+        try {
+          await dispatchHrWelcomeEmail({
+            eventId: eventToDispatch.id,
+            requestHeaders: req.headers,
+            dbOverride,
+            env: deps?.env,
+            resendClient:
+              deps?.welcomeResendClient ??
+              (deps?.resendClient as HrWelcomeEmailSenderClient | undefined),
+            now,
+          });
+        } catch (dispatchErr) {
+          console.error(
+            `[V2 Invitations] Error inesperado despachando bienvenida Admin para evento ${eventToDispatch.id}:`,
+            dispatchErr instanceof Error ? dispatchErr.message : 'UNKNOWN_ERROR'
+          );
+        }
+      }
 
       res.status(201).json({
         success: true,
@@ -863,7 +993,9 @@ export async function handleV2Invitations(
         companyName: created.companyName,
         activationUrl,
         env: activeEnv,
-        resendClient: deps?.resendClient,
+        resendClient: deps?.resendClient as
+          | InvitationEmailSenderClient
+          | undefined,
       });
 
       res.status(201).json({

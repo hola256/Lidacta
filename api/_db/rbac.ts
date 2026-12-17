@@ -1,5 +1,10 @@
 import { revokeAllUserSessionsTx } from './auth.js';
 import {
+  enqueueWelcomeEmailTx,
+  WELCOME_EVENT_TYPES_BY_ROLE,
+  type HrWelcomeEmailEventRecord,
+} from './hrWelcomeEmail.js';
+import {
   canCreateInvitationOrActivateUser,
   getLockedCompanySeatUsageTx,
   QuotaPolicyError,
@@ -307,6 +312,8 @@ export async function updateUserProfileTx(
     actor: DbActorContext;
     targetUserId: string;
     markProfileCompleted?: boolean;
+    enqueueHrWelcomeIfFirstCompletion?: boolean;
+    onHrWelcomeEmailEnqueued?: (event: HrWelcomeEmailEventRecord) => void;
     updates: {
       name?: unknown;
       position?: unknown;
@@ -548,9 +555,10 @@ export async function updateUserProfileTx(
     }
   }
 
+  const wasProfileCompleted = Boolean(target.is_profile_completed);
   const nextCompleted = params.markProfileCompleted
     ? true
-    : Boolean(target.is_profile_completed);
+    : wasProfileCompleted;
 
   await executor.query(
     `UPDATE users
@@ -579,6 +587,25 @@ export async function updateUserProfileTx(
       now.toISOString(),
     ]
   );
+
+  if (
+    params.enqueueHrWelcomeIfFirstCompletion &&
+    params.markProfileCompleted &&
+    !wasProfileCompleted &&
+    nextCompleted &&
+    (target.role === 'hr' || target.role === 'leader') &&
+    nextStatus === 'active'
+  ) {
+    const enqueuedEvent = await enqueueWelcomeEmailTx(executor, {
+      userId: target.id,
+      companyId: target.company_id,
+      eventType: WELCOME_EVENT_TYPES_BY_ROLE[target.role],
+      now,
+    });
+    if (enqueuedEvent) {
+      params.onHrWelcomeEmailEnqueued?.(enqueuedEvent);
+    }
+  }
 
   if (nextStatus === 'inactive') {
     await revokeAllUserSessionsTx(executor, cleanTargetId, now);

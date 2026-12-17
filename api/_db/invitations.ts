@@ -1,6 +1,11 @@
 import crypto from 'node:crypto';
 import { Resend } from 'resend';
 import { generateOpaqueToken, normalizeEmail, sha256Hex } from './auth.js';
+import {
+  ADMIN_WELCOME_EVENT_TYPE,
+  enqueueWelcomeEmailTx,
+  type HrWelcomeEmailEventRecord,
+} from './hrWelcomeEmail.js';
 import { hashPasswordArgon2id } from './password.js';
 import {
   canAcceptPendingInvitation,
@@ -458,6 +463,8 @@ export async function acceptInvitationTx(
     token: string;
     name: string;
     password: string;
+    enqueueAdminWelcome?: boolean;
+    onWelcomeEmailEnqueued?: (event: HrWelcomeEmailEventRecord) => void;
     now?: Date;
   }
 ): Promise<{
@@ -595,6 +602,18 @@ export async function acceptInvitationTx(
       'INVITATION_ALREADY_USED',
       'La invitacion ya fue reclamada concurrentemente.'
     );
+  }
+
+  if (params.enqueueAdminWelcome && mappedInv.role === 'admin') {
+    const enqueuedEvent = await enqueueWelcomeEmailTx(executor, {
+      userId: newUserId,
+      companyId: mappedInv.companyId,
+      eventType: ADMIN_WELCOME_EVENT_TYPE,
+      now,
+    });
+    if (enqueuedEvent) {
+      params.onWelcomeEmailEnqueued?.(enqueuedEvent);
+    }
   }
 
   return {
