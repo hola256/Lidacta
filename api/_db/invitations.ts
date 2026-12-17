@@ -2,8 +2,8 @@ import crypto from 'node:crypto';
 import { Resend } from 'resend';
 import { generateOpaqueToken, normalizeEmail, sha256Hex } from './auth.js';
 import {
-  ADMIN_WELCOME_EVENT_TYPE,
   enqueueWelcomeEmailTx,
+  WELCOME_EVENT_TYPES_BY_ROLE,
   type HrWelcomeEmailEventRecord,
 } from './hrWelcomeEmail.js';
 import { hashPasswordArgon2id } from './password.js';
@@ -463,7 +463,7 @@ export async function acceptInvitationTx(
     token: string;
     name: string;
     password: string;
-    enqueueAdminWelcome?: boolean;
+    enqueueWelcomeEmail?: boolean;
     onWelcomeEmailEnqueued?: (event: HrWelcomeEmailEventRecord) => void;
     now?: Date;
   }
@@ -604,11 +604,16 @@ export async function acceptInvitationTx(
     );
   }
 
-  if (params.enqueueAdminWelcome && mappedInv.role === 'admin') {
+  if (
+    params.enqueueWelcomeEmail &&
+    (mappedInv.role === 'leader' ||
+      mappedInv.role === 'hr' ||
+      mappedInv.role === 'admin')
+  ) {
     const enqueuedEvent = await enqueueWelcomeEmailTx(executor, {
       userId: newUserId,
       companyId: mappedInv.companyId,
-      eventType: ADMIN_WELCOME_EVENT_TYPE,
+      eventType: WELCOME_EVENT_TYPES_BY_ROLE[mappedInv.role],
       now,
     });
     if (enqueuedEvent) {

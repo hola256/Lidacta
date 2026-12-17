@@ -258,7 +258,7 @@ function getRoleWelcomeCopy(role: UserRole): RoleWelcomeCopy {
     return {
       roleLabel: 'Líder de Equipo',
       subjectSuffix: '',
-      introActionText: 'completado con éxito',
+      introActionText: 'activada con éxito',
       bodyParagraph:
         'Lidacta es tu espacio seguro, confidencial y práctico en el que tendrás un mentor para acompañarte y ayudarte a resolver los retos cotidianos relacionados con el manejo de personas. Podrás analizar situaciones reales de tu equipo, practicar antes de actuar y establecer acciones concretas que fortalezcan tu autonomía como líder.',
       highlightTitle: '🔒 Confidencialidad Absoluta Garantizada',
@@ -271,7 +271,7 @@ function getRoleWelcomeCopy(role: UserRole): RoleWelcomeCopy {
     return {
       roleLabel: 'Gestión de Talento Humano (RH)',
       subjectSuffix: ' — Espacio de Gestión de Talento',
-      introActionText: 'completado con éxito',
+      introActionText: 'activada con éxito',
       bodyParagraph:
         'Lidacta es tu espacio de Gestión de Talento para impulsar el desarrollo de tus líderes, invitar y administrar integrantes de tu organización conforme a los cupos asignados, y dar seguimiento a su participación y progreso mediante indicadores agregados.',
       highlightTitle: '🔒 Privacidad y Resguardo de Conversaciones',

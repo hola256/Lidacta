@@ -622,6 +622,9 @@ class InMemoryDbSimulator {
           });
           return { rows: [], rowCount: 1 };
         }
+        if (cleanSql.includes('hr_welcome_email_events')) {
+          return { rows: [], rowCount: 0 };
+        }
 
         throw new Error(`Unhandled SQL in simulator: ${cleanSql}`);
       },

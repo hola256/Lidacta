@@ -9,12 +9,14 @@ import {
   ADMIN_WELCOME_EVENT_TYPE,
   buildWelcomeEmailContent,
   dispatchHrWelcomeEmail,
+  enqueueWelcomeEmailTx,
   HR_WELCOME_EVENT_TYPE,
   HR_WELCOME_MAX_ATTEMPTS,
   HR_WELCOME_SENDING_IDEMPOTENCY_WINDOW_MS,
   HR_WELCOME_SENDING_LEASE_MS,
   LEADER_WELCOME_EVENT_TYPE,
   retryHrWelcomeEmailForUser,
+  WELCOME_EVENT_TYPES_BY_ROLE,
   type HrWelcomeEmailSenderClient,
   type HrWelcomeEmailStatus,
   type WelcomeEmailEventType,
@@ -194,7 +196,9 @@ class InMemoryHrWelcomeDb {
         }
 
         if (
-          cleanSql.includes('FROM users u JOIN companies c ON c.id = u.company_id WHERE u.id = $1 FOR UPDATE')
+          cleanSql.includes(
+            'FROM users u JOIN companies c ON c.id = u.company_id WHERE u.id = $1 FOR UPDATE'
+          )
         ) {
           const u = db.users.get(String(params[0]));
           if (!u) return { rows: [], rowCount: 0 };
@@ -525,7 +529,10 @@ function createMockResend(
   handler?: (
     call: CapturedEmailCall,
     callIndex: number
-  ) => Promise<{ data?: { id?: string } | null; error?: { name?: string; message?: string; statusCode?: number | null } | null }>
+  ) => Promise<{
+    data?: { id?: string } | null;
+    error?: { name?: string; message?: string; statusCode?: number | null } | null;
+  }>
 ): {
   client: HrWelcomeEmailSenderClient;
   calls: CapturedEmailCall[];
@@ -667,408 +674,79 @@ function seedFixture(options: {
   };
 }
 
-function assertProductionVisualDesign(html: string) {
-  assert.ok(html.includes('background-color: #F8F6F4'), 'Outer background must be #F8F6F4');
-  assert.ok(html.includes('max-width: 600px'), 'Card must be max-width 600px');
-  assert.ok(html.includes('border-radius: 16px'), 'Card must keep border-radius 16px');
-  assert.ok(html.includes('border: 1px solid #EADBCE'), 'Card must keep border #EADBCE');
-  assert.ok(html.includes('background-color: #2D1B4E'), 'Header must use #2D1B4E');
-  assert.ok(html.includes('LIDACTA'), 'Header must include LIDACTA');
-  assert.ok(
-    html.includes('Desarrollo de Liderazgo en Acción'),
-    'Header must include subtitle'
-  );
-  assert.ok(html.includes('#F7B538'), 'Accent gold #F7B538 must be preserved');
-  assert.ok(html.includes('#FFF7EF'), 'Warm cream #FFF7EF must be preserved');
-  assert.ok(html.includes('background-color: #BF3A1B'), 'CTA button must use #BF3A1B');
-  assert.ok(html.includes('Acceder a Lidacta →'), 'CTA text must match Production');
-  assert.ok(!html.includes('inviteToken'));
-  assert.ok(!html.includes('aistudio.google.com'));
-  assert.ok(!html.includes('ais-dev-'));
-}
-
-test('1 & 5. HR completes profile for the first time -> outbox event created and sent via Resend with Production design, RH copy & STAGING_PUBLIC_URL', async () => {
-  const fixture = seedFixture({
-    role: 'hr',
-    email: 'rh.qa@empresa1.com',
-    isProfileCompleted: false,
-  });
-  const resend = createMockResend();
-  const recorder = createResponseRecorder();
-
-  await handleV2Users(
-    fixture.makeCompleteProfileRequest(),
-    recorder.res,
-    fixture.executor,
-    fixture.now,
-    { env: fixture.stagingEnv, resendClient: resend.client }
-  );
-
-  assert.equal(recorder.getStatus(), 200);
-  const json = recorder.getJson();
-  assert.equal(json.success, true);
-  assert.equal((json.user as { isProfileCompleted: boolean }).isProfileCompleted, true);
-
-  assert.equal(resend.calls.length, 1);
-  const call = resend.calls[0];
-  assert.deepEqual(call.payload.to, ['rh.qa@empresa1.com']);
-  assert.equal(call.payload.from, 'Lidacta <notificaciones@taniapadierna.com>');
-  assert.equal(call.payload.replyTo, 'hola@lidacta.com');
-  assertProductionVisualDesign(call.payload.html);
-  assert.match(call.payload.html, /Gestión de Talento Humano \(RH\)/i);
-  assert.match(call.payload.html, /impulsar el desarrollo de tus líderes/i);
-  assert.match(call.payload.html, /Privacidad y Resguardo de Conversaciones/i);
-  assert.match(call.payload.html, /Empresa1 QA/);
-  assert.ok(
-    call.payload.html.includes('https://lidacta-git-staging-hola-6114.vercel.app/'),
-    'HTML CTA must use STAGING_PUBLIC_URL'
-  );
-  assert.match(call.payload.text, /Gestión de Talento Humano \(RH\)/i);
-  assert.match(call.payload.text, /impulsar el desarrollo de tus líderes/i);
-  assert.ok(
-    call.payload.text.includes('https://lidacta-git-staging-hola-6114.vercel.app/'),
-    'Plain text must include STAGING_PUBLIC_URL'
-  );
-  assert.ok(call.options?.idempotencyKey?.startsWith('hr-welcome:'));
-
-  const events = Array.from(fixture.db.outboxEvents.values());
-  assert.equal(events.length, 1);
-  assert.equal(events[0].event_type, HR_WELCOME_EVENT_TYPE);
-  assert.equal(events[0].status, 'sent');
-  assert.equal(events[0].attempts, 1);
-  assert.equal(events[0].provider_email_id, 're_msg_1');
-  assert.ok(events[0].sent_at !== null);
-  assert.equal(events[0].last_error_code, null);
-  assert.equal(events[0].last_error_message, null);
-  assert.equal(call.options?.idempotencyKey, `hr-welcome:${events[0].id}`);
-});
-
-test('2. Leader completes profile for the first time -> outbox event created and sent via Resend with Production design & Leader copy, without duplicate on second completion', async () => {
-  const fixture = seedFixture({
-    role: 'leader',
-    email: 'lider.qa@empresa1.com',
-    isProfileCompleted: false,
-    name: 'Carlos Líder',
-  });
-  const resend = createMockResend();
-  const recorder = createResponseRecorder();
-
-  await handleV2Users(
-    fixture.makeCompleteProfileRequest({
-      name: 'Carlos Líder',
-      position: 'Gerente de Operaciones',
-      area: 'Operaciones',
-    }),
-    recorder.res,
-    fixture.executor,
-    fixture.now,
-    { env: fixture.stagingEnv, resendClient: resend.client }
-  );
-
-  assert.equal(recorder.getStatus(), 200);
-  assert.equal(fixture.db.outboxEvents.size, 1);
-  assert.equal(resend.calls.length, 1);
-
-  const call = resend.calls[0];
-  assert.deepEqual(call.payload.to, ['lider.qa@empresa1.com']);
-  assertProductionVisualDesign(call.payload.html);
-  assert.match(call.payload.subject, /¡Te damos la bienvenida a Lidacta, Carlos Líder!/);
-  assert.match(call.payload.html, /Líder de Equipo/);
-  assert.match(call.payload.html, /espacio seguro, confidencial y práctico/i);
-  assert.match(call.payload.html, /Confidencialidad Absoluta Garantizada/i);
-  assert.ok(
-    call.payload.html.includes('https://lidacta-git-staging-hola-6114.vercel.app/'),
-    'Leader HTML CTA must use STAGING_PUBLIC_URL'
-  );
-  assert.match(call.payload.text, /Líder de Equipo/);
-  assert.match(call.payload.text, /Confidencialidad Absoluta Garantizada/i);
-  assert.ok(
-    call.payload.text.includes('https://lidacta-git-staging-hola-6114.vercel.app/')
-  );
-
-  const [ev] = Array.from(fixture.db.outboxEvents.values());
-  assert.equal(ev.event_type, LEADER_WELCOME_EVENT_TYPE);
-  assert.equal(ev.status, 'sent');
-  assert.equal(ev.attempts, 1);
-  assert.equal(call.options?.idempotencyKey, `hr-welcome:${ev.id}`);
-
-  // Second complete-profile call must not create another event or call Resend again
-  const secondRec = createResponseRecorder();
-  await handleV2Users(
-    fixture.makeCompleteProfileRequest({ name: 'Carlos Líder' }),
-    secondRec.res,
-    fixture.executor,
-    new Date(fixture.now.getTime() + 60_000),
-    { env: fixture.stagingEnv, resendClient: resend.client }
-  );
-  assert.equal(secondRec.getStatus(), 200);
-  assert.equal(fixture.db.outboxEvents.size, 1);
-  assert.equal(resend.calls.length, 1);
-});
-
-test('3. Admin completes profile -> no outbox event created and Resend not called', async () => {
+function seedInvitationFixture(options: {
+  role: UserRole;
+  email: string;
+  name?: string;
+}) {
   const fixture = seedFixture({
     role: 'admin',
-    email: 'admin.qa@empresa1.com',
-    isProfileCompleted: false,
-  });
-  const resend = createMockResend();
-  const recorder = createResponseRecorder();
-
-  await handleV2Users(
-    fixture.makeCompleteProfileRequest(),
-    recorder.res,
-    fixture.executor,
-    fixture.now,
-    { env: fixture.stagingEnv, resendClient: resend.client }
-  );
-
-  assert.equal(recorder.getStatus(), 200);
-  assert.equal(fixture.db.outboxEvents.size, 0);
-  assert.equal(resend.calls.length, 0);
-});
-
-test('4. HR profile already completed -> no new outbox event and Resend not called', async () => {
-  const fixture = seedFixture({
-    role: 'hr',
-    email: 'rh.ya.completo@empresa1.com',
+    email: 'existing.admin@empresa1.com',
     isProfileCompleted: true,
+    name: 'Admin Existente',
   });
-  const resend = createMockResend();
-  const recorder = createResponseRecorder();
+  const rawToken = `inv_tok_${options.role}_secret_123456`;
+  const invitationId = `inv_${options.role}_1`;
 
-  await handleV2Users(
-    fixture.makeCompleteProfileRequest(),
-    recorder.res,
-    fixture.executor,
-    fixture.now,
-    { env: fixture.stagingEnv, resendClient: resend.client }
-  );
-
-  assert.equal(recorder.getStatus(), 200);
-  assert.equal(fixture.db.outboxEvents.size, 0);
-  assert.equal(resend.calls.length, 0);
-});
-
-test('6a. Resend error does NOT revert completed profile and records failed outbox status safely', async () => {
-  const fixture = seedFixture({
-    role: 'hr',
-    email: 'rh.fail@empresa1.com',
-    isProfileCompleted: false,
+  fixture.db.invitations.set(invitationId, {
+    id: invitationId,
+    company_id: fixture.companyId,
+    email: options.email,
+    role: options.role,
+    token_hash: sha256Hex(rawToken),
+    status: 'pending',
+    invited_by_user_id: fixture.userId,
+    accepted_by_user_id: null,
+    expires_at: new Date(fixture.now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+    accepted_at: null,
+    revoked_at: null,
+    created_at: fixture.now.toISOString(),
   });
-  const resend = createMockResend(async () => ({
-    data: null,
-    error: {
-      name: 'rate_limit_exceeded',
-      message: 'Too many requests for key re_secret_999999999 from rh.fail@empresa1.com',
-      statusCode: 429,
+
+  const makeAcceptRequest = (
+    bodyOverrides: Record<string, unknown> = {}
+  ): HttpHandlerRequest => ({
+    method: 'POST',
+    url: '/api/v2/invitations?action=accept',
+    headers: {
+      origin: 'https://lidacta-git-staging-hola-6114.vercel.app',
+      host: 'lidacta-git-staging-hola-6114.vercel.app',
     },
-  }));
-  const recorder = createResponseRecorder();
-
-  await handleV2Users(
-    fixture.makeCompleteProfileRequest(),
-    recorder.res,
-    fixture.executor,
-    fixture.now,
-    { env: fixture.stagingEnv, resendClient: resend.client }
-  );
-
-  assert.equal(recorder.getStatus(), 200);
-  assert.equal(fixture.db.users.get(fixture.userId)?.is_profile_completed, true);
-
-  const events = Array.from(fixture.db.outboxEvents.values());
-  assert.equal(events.length, 1);
-  assert.equal(events[0].status, 'failed');
-  assert.equal(events[0].attempts, 1);
-  assert.equal(events[0].provider_email_id, null);
-  assert.equal(events[0].sent_at, null);
-  assert.equal(events[0].last_error_code, 'RATE_LIMIT_EXCEEDED');
-  assert.ok(events[0].last_error_message);
-  assert.ok(!events[0].last_error_message!.includes('re_secret_999999999'));
-  assert.ok(!events[0].last_error_message!.includes('rh.fail@empresa1.com'));
-});
-
-test('6b. Missing RESEND_API_KEY does NOT block profile completion and persists failed outbox record', async () => {
-  const fixture = seedFixture({
-    role: 'hr',
-    email: 'rh.nokey@empresa1.com',
-    isProfileCompleted: false,
+    body: {
+      token: rawToken,
+      name: options.name ?? 'Usuario Invitado',
+      password: 'StrongPassword#2026!',
+      ...bodyOverrides,
+    },
   });
-  const recorder = createResponseRecorder();
 
-  const envWithoutKey: NodeJS.ProcessEnv = {
-    ...fixture.stagingEnv,
-    RESEND_API_KEY: '',
+  return {
+    ...fixture,
+    invitationId,
+    rawToken,
+    makeAcceptRequest,
   };
+}
 
-  await handleV2Users(
-    fixture.makeCompleteProfileRequest(),
-    recorder.res,
-    fixture.executor,
-    fixture.now,
-    { env: envWithoutKey }
-  );
-
-  assert.equal(recorder.getStatus(), 200);
-  assert.equal(fixture.db.users.get(fixture.userId)?.is_profile_completed, true);
-
-  const events = Array.from(fixture.db.outboxEvents.values());
-  assert.equal(events.length, 1);
-  assert.equal(events[0].status, 'failed');
-  assert.equal(events[0].attempts, 1);
-  assert.equal(events[0].last_error_code, 'RESEND_API_KEY_NOT_CONFIGURED');
-});
-
-test('7. Two concurrent complete-profile requests -> only 1 outbox event created and 1 Resend email sent', async () => {
-  const fixture = seedFixture({
-    role: 'hr',
-    email: 'rh.concurrent@empresa1.com',
-    isProfileCompleted: false,
+function addSessionForUser(
+  fixture: ReturnType<typeof seedFixture>,
+  userId: string,
+  sessionKey: string
+) {
+  const sessionToken = `tok_${sessionKey}`;
+  const csrfToken = `csrf_${sessionKey}`;
+  fixture.db.sessions.set(sessionKey, {
+    id: sessionKey,
+    user_id: userId,
+    company_id: fixture.companyId,
+    token_hash: sha256Hex(sessionToken),
+    expires_at: new Date(fixture.now.getTime() + 60 * 60 * 1000).toISOString(),
+    absolute_expires_at: new Date(fixture.now.getTime() + 24 * 60 * 60 * 1000).toISOString(),
+    revoked_at: null,
+    last_seen_at: fixture.now.toISOString(),
   });
-  const resend = createMockResend(async (_call, index) => {
-    await new Promise((r) => setTimeout(r, 15));
-    return { data: { id: `re_concurrent_${index}` }, error: null };
-  });
-
-  const rec1 = createResponseRecorder();
-  const rec2 = createResponseRecorder();
-
-  await Promise.all([
-    handleV2Users(
-      fixture.makeCompleteProfileRequest(),
-      rec1.res,
-      fixture.executor,
-      fixture.now,
-      { env: fixture.stagingEnv, resendClient: resend.client }
-    ),
-    handleV2Users(
-      fixture.makeCompleteProfileRequest(),
-      rec2.res,
-      fixture.executor,
-      fixture.now,
-      { env: fixture.stagingEnv, resendClient: resend.client }
-    ),
-  ]);
-
-  assert.equal(rec1.getStatus(), 200);
-  assert.equal(rec2.getStatus(), 200);
-  assert.equal(fixture.db.outboxEvents.size, 1);
-  assert.equal(resend.calls.length, 1);
-
-  const [event] = Array.from(fixture.db.outboxEvents.values());
-  assert.equal(event.status, 'sent');
-  assert.equal(event.attempts, 1);
-
-  // Also verify concurrent direct dispatch on the same event cannot double-send
-  const extraDispatch = await dispatchHrWelcomeEmail({
-    eventId: event.id,
-    dbOverride: fixture.executor,
-    env: fixture.stagingEnv,
-    resendClient: resend.client,
-    now: fixture.now,
-  });
-  assert.equal(extraDispatch.attempted, false);
-  assert.equal(extraDispatch.sent, true);
-  assert.equal(resend.calls.length, 1);
-});
-
-test('8. Retry of a failed event reuses the same outbox row, increments attempts, sends with same idempotencyKey, and never resends after sent', async () => {
-  const fixture = seedFixture({
-    role: 'hr',
-    email: 'rh.retry@empresa1.com',
-    isProfileCompleted: false,
-  });
-  const resend = createMockResend(async (_call, index) => {
-    if (index === 1) {
-      throw new Error('Temporary upstream timeout');
-    }
-    return { data: { id: 're_retry_success_2' }, error: null };
-  });
-
-  const recorder = createResponseRecorder();
-  await handleV2Users(
-    fixture.makeCompleteProfileRequest(),
-    recorder.res,
-    fixture.executor,
-    fixture.now,
-    { env: fixture.stagingEnv, resendClient: resend.client }
-  );
-
-  assert.equal(recorder.getStatus(), 200);
-  assert.equal(fixture.db.outboxEvents.size, 1);
-  const [failedEvent] = Array.from(fixture.db.outboxEvents.values());
-  const originalEventId = failedEvent.id;
-  assert.equal(failedEvent.status, 'failed');
-  assert.equal(failedEvent.attempts, 1);
-
-  const retryResult = await retryHrWelcomeEmailForUser({
-    userId: fixture.userId,
-    dbOverride: fixture.executor,
-    env: fixture.stagingEnv,
-    resendClient: resend.client,
-    now: new Date('2026-12-16T18:05:00.000Z'),
-  });
-
-  assert.equal(retryResult.attempted, true);
-  assert.equal(retryResult.sent, true);
-  assert.equal(retryResult.eventId, originalEventId);
-  assert.equal(retryResult.providerEmailId, 're_retry_success_2');
-  assert.equal(fixture.db.outboxEvents.size, 1);
-  assert.equal(resend.calls.length, 2);
-  assert.equal(
-    resend.calls[0].options?.idempotencyKey,
-    `hr-welcome:${originalEventId}`
-  );
-  assert.equal(
-    resend.calls[1].options?.idempotencyKey,
-    `hr-welcome:${originalEventId}`
-  );
-
-  const updated = fixture.db.outboxEvents.get(originalEventId)!;
-  assert.equal(updated.status, 'sent');
-  assert.equal(updated.attempts, 2);
-  assert.equal(updated.provider_email_id, 're_retry_success_2');
-  assert.equal(updated.last_error_code, null);
-  assert.equal(updated.last_error_message, null);
-
-  // Subsequent retry after `sent` must not send again
-  const secondRetry = await retryHrWelcomeEmailForUser({
-    userId: fixture.userId,
-    dbOverride: fixture.executor,
-    env: fixture.stagingEnv,
-    resendClient: resend.client,
-    now: new Date('2026-12-16T18:10:00.000Z'),
-  });
-  assert.equal(secondRetry.attempted, false);
-  assert.equal(secondRetry.sent, true);
-  assert.equal(resend.calls.length, 2);
-});
-
-test('9. Recipient email always comes from authenticated PostgreSQL user record, ignoring body email', async () => {
-  const fixture = seedFixture({
-    role: 'hr',
-    email: 'RH.Oficial@Empresa1.com',
-    isProfileCompleted: false,
-  });
-  const resend = createMockResend();
-  const recorder = createResponseRecorder();
-
-  await handleV2Users(
-    fixture.makeCompleteProfileRequest({
-      email: 'spoofed.attacker@evil.example',
-      to: 'spoofed2@evil.example',
-    }),
-    recorder.res,
-    fixture.executor,
-    fixture.now,
-    { env: fixture.stagingEnv, resendClient: resend.client }
-  );
-
-  assert.equal(recorder.getStatus(), 200);
-  assert.equal(resend.calls.length, 1);
-  assert.deepEqual(resend.calls[0].payload.to, ['rh.oficial@empresa1.com']);
-});
+  return { sessionToken, csrfToken };
+}
 
 function addAdminActorToFixture(
   fixture: ReturnType<typeof seedFixture>,
@@ -1107,6 +785,7 @@ function addAdminActorToFixture(
 
   const makeRetryRequest = (
     overrides: {
+      userId?: string;
       body?: Record<string, unknown>;
       omitCsrf?: boolean;
       omitSession?: boolean;
@@ -1127,7 +806,7 @@ function addAdminActorToFixture(
       ...(overrides.omitCsrf ? {} : { 'x-csrf-token': csrfToken }),
     },
     body: {
-      userId: fixture.userId,
+      userId: overrides.userId ?? fixture.userId,
       ...(overrides.body ?? {}),
     },
   });
@@ -1135,81 +814,488 @@ function addAdminActorToFixture(
   return { actorId, makeRetryRequest };
 }
 
-test('10. Authorized admin retries eligible failed event via POST ?action=retry-hr-welcome preserving idempotencyKey and ignoring spoofed email', async () => {
-  const fixture = seedFixture({
+function assertProductionVisualDesign(html: string) {
+  assert.ok(html.includes('background-color: #F8F6F4'), 'Outer background must be #F8F6F4');
+  assert.ok(html.includes('max-width: 600px'), 'Card must be max-width 600px');
+  assert.ok(html.includes('border-radius: 16px'), 'Card must keep border-radius 16px');
+  assert.ok(html.includes('border: 1px solid #EADBCE'), 'Card must keep border #EADBCE');
+  assert.ok(html.includes('background-color: #2D1B4E'), 'Header must use #2D1B4E');
+  assert.ok(html.includes('LIDACTA'), 'Header must include LIDACTA');
+  assert.ok(
+    html.includes('Desarrollo de Liderazgo en Acción'),
+    'Header must include subtitle'
+  );
+  assert.ok(html.includes('#F7B538'), 'Accent gold #F7B538 must be preserved');
+  assert.ok(html.includes('#FFF7EF'), 'Warm cream #FFF7EF must be preserved');
+  assert.ok(html.includes('background-color: #BF3A1B'), 'CTA button must use #BF3A1B');
+  assert.ok(html.includes('Acceder a Lidacta →'), 'CTA text must match Production');
+  assert.ok(!html.includes('inviteToken'));
+  assert.ok(!html.includes('aistudio.google.com'));
+  assert.ok(!html.includes('ais-dev-'));
+}
+
+test('1. All three roles (leader, hr, admin) generate welcome event and send via Resend immediately upon invitation acceptance without completing profile', async () => {
+  const cases: Array<{
+    role: UserRole;
+    email: string;
+    name: string;
+    expectedEventType: WelcomeEmailEventType;
+    expectedRoleLabel: RegExp;
+    expectedBodyCue: RegExp;
+    expectedHighlightCue: RegExp;
+  }> = [
+    {
+      role: 'leader',
+      email: 'lider.accept@empresa1.com',
+      name: 'Carlos Líder',
+      expectedEventType: LEADER_WELCOME_EVENT_TYPE,
+      expectedRoleLabel: /Líder de Equipo/,
+      expectedBodyCue: /espacio seguro, confidencial y práctico/i,
+      expectedHighlightCue: /Confidencialidad Absoluta Garantizada/,
+    },
+    {
+      role: 'hr',
+      email: 'rh.accept@empresa1.com',
+      name: 'Laura Talento',
+      expectedEventType: HR_WELCOME_EVENT_TYPE,
+      expectedRoleLabel: /Gestión de Talento Humano \(RH\)/,
+      expectedBodyCue: /impulsar el desarrollo de tus líderes/i,
+      expectedHighlightCue: /Privacidad y Resguardo de Conversaciones/,
+    },
+    {
+      role: 'admin',
+      email: 'admin.accept@empresa1.com',
+      name: 'Sofía Administradora',
+      expectedEventType: ADMIN_WELCOME_EVENT_TYPE,
+      expectedRoleLabel: /Administrador/,
+      expectedBodyCue: /panel de administración/i,
+      expectedHighlightCue: /Control Organizacional y Gobernanza/,
+    },
+  ];
+
+  for (const c of cases) {
+    const fixture = seedInvitationFixture({
+      role: c.role,
+      email: c.email,
+      name: c.name,
+    });
+    const resend = createMockResend();
+    const rec = createResponseRecorder();
+
+    await handleV2Invitations(
+      fixture.makeAcceptRequest(),
+      rec.res,
+      fixture.executor,
+      fixture.now,
+      { env: fixture.stagingEnv, resendClient: resend.client }
+    );
+
+    assert.equal(rec.getStatus(), 201, `${c.role} accept must return 201`);
+    const json = rec.getJson();
+    assert.equal(json.success, true);
+    const createdUser = json.user as {
+      id: string;
+      role: UserRole;
+      email: string;
+      isProfileCompleted: boolean;
+    };
+    assert.equal(createdUser.role, c.role);
+    assert.equal(createdUser.email, c.email);
+    assert.equal(
+      createdUser.isProfileCompleted,
+      false,
+      `${c.role} welcome email must not depend on profile completion`
+    );
+
+    assert.equal(fixture.db.outboxEvents.size, 1);
+    assert.equal(resend.calls.length, 1);
+
+    const [ev] = Array.from(fixture.db.outboxEvents.values());
+    assert.equal(ev.event_type, c.expectedEventType);
+    assert.equal(ev.user_id, createdUser.id);
+    assert.equal(ev.status, 'sent');
+    assert.equal(ev.attempts, 1);
+    assert.equal(ev.provider_email_id, 're_msg_1');
+    assert.ok(ev.sent_at !== null);
+
+    const call = resend.calls[0];
+    assert.deepEqual(call.payload.to, [c.email]);
+    assert.equal(call.payload.from, 'Lidacta <notificaciones@taniapadierna.com>');
+    assert.equal(call.payload.replyTo, 'hola@lidacta.com');
+    assertProductionVisualDesign(call.payload.html);
+    assert.match(call.payload.html, /activada con éxito/);
+    assert.match(call.payload.html, c.expectedRoleLabel);
+    assert.match(call.payload.html, c.expectedBodyCue);
+    assert.match(call.payload.html, c.expectedHighlightCue);
+    assert.match(call.payload.html, /Empresa1 QA/);
+    assert.ok(
+      call.payload.html.includes('https://lidacta-git-staging-hola-6114.vercel.app/')
+    );
+    assert.match(call.payload.text, /activada con éxito/);
+    assert.match(call.payload.text, c.expectedRoleLabel);
+    assert.match(call.payload.text, c.expectedBodyCue);
+    assert.match(call.payload.text, c.expectedHighlightCue);
+    assert.ok(
+      call.payload.text.includes('https://lidacta-git-staging-hola-6114.vercel.app/')
+    );
+    assert.equal(call.options?.idempotencyKey, `hr-welcome:${ev.id}`);
+  }
+});
+
+test('2. Completing profile afterward does NOT generate a duplicate welcome email for any role (leader, hr, admin)', async () => {
+  for (const role of ['leader', 'hr', 'admin'] as const) {
+    const fixture = seedInvitationFixture({
+      role,
+      email: `fullflow.${role}@empresa1.com`,
+      name: `Usuario ${role}`,
+    });
+    const resend = createMockResend();
+    const acceptRec = createResponseRecorder();
+
+    await handleV2Invitations(
+      fixture.makeAcceptRequest(),
+      acceptRec.res,
+      fixture.executor,
+      fixture.now,
+      { env: fixture.stagingEnv, resendClient: resend.client }
+    );
+    assert.equal(acceptRec.getStatus(), 201);
+    const createdUser = acceptRec.getJson().user as { id: string };
+    assert.equal(fixture.db.outboxEvents.size, 1);
+    assert.equal(resend.calls.length, 1);
+
+    const { sessionToken, csrfToken } = addSessionForUser(
+      fixture,
+      createdUser.id,
+      `sess_new_${role}`
+    );
+
+    const completeRec = createResponseRecorder();
+    await handleV2Users(
+      {
+        method: 'PATCH',
+        url: '/api/v2/users?action=complete-profile',
+        headers: {
+          origin: 'https://lidacta-git-staging-hola-6114.vercel.app',
+          host: 'lidacta-git-staging-hola-6114.vercel.app',
+          cookie: `${SESSION_COOKIE_NAME}=${sessionToken}; ${CSRF_COOKIE_NAME}=${csrfToken}`,
+          'x-csrf-token': csrfToken,
+        },
+        body: {
+          name: `Usuario ${role}`,
+          position: 'Dirección',
+          area: 'Operaciones',
+          directReports: 3,
+          birthDate: '1990-05-14',
+          whatsapp: '+525511223344',
+        },
+      },
+      completeRec.res,
+      fixture.executor,
+      new Date(fixture.now.getTime() + 60_000),
+      { env: fixture.stagingEnv, resendClient: resend.client }
+    );
+
+    assert.equal(completeRec.getStatus(), 200);
+    assert.equal(
+      (completeRec.getJson().user as { isProfileCompleted: boolean }).isProfileCompleted,
+      true
+    );
+    assert.equal(
+      fixture.db.outboxEvents.size,
+      1,
+      `${role} complete-profile must not create a second outbox event`
+    );
+    assert.equal(
+      resend.calls.length,
+      1,
+      `${role} complete-profile must not send a second email`
+    );
+  }
+});
+
+test('3. Direct complete-profile without invitation acceptance does NOT trigger welcome email for leader, hr, or admin', async () => {
+  for (const role of ['leader', 'hr', 'admin'] as const) {
+    const fixture = seedFixture({
+      role,
+      email: `direct.${role}@empresa1.com`,
+      isProfileCompleted: false,
+    });
+    const resend = createMockResend();
+    const recorder = createResponseRecorder();
+
+    await handleV2Users(
+      fixture.makeCompleteProfileRequest(),
+      recorder.res,
+      fixture.executor,
+      fixture.now,
+      { env: fixture.stagingEnv, resendClient: resend.client }
+    );
+
+    assert.equal(recorder.getStatus(), 200);
+    assert.equal(
+      (recorder.getJson().user as { isProfileCompleted: boolean }).isProfileCompleted,
+      true
+    );
+    assert.equal(fixture.db.outboxEvents.size, 0);
+    assert.equal(resend.calls.length, 0);
+  }
+});
+
+test('4. Reusing or racing invitation acceptance never produces duplicate accounts or duplicate welcome emails', async () => {
+  for (const role of ['leader', 'hr', 'admin'] as const) {
+    const fixture = seedInvitationFixture({
+      role,
+      email: `race.${role}@empresa1.com`,
+      name: `Concurrent ${role}`,
+    });
+    const resend = createMockResend(async (_call, index) => {
+      await new Promise((r) => setTimeout(r, 15));
+      return { data: { id: `re_concurrent_${role}_${index}` }, error: null };
+    });
+
+    const rec1 = createResponseRecorder();
+    const rec2 = createResponseRecorder();
+    await Promise.all([
+      handleV2Invitations(
+        fixture.makeAcceptRequest(),
+        rec1.res,
+        fixture.executor,
+        fixture.now,
+        { env: fixture.stagingEnv, resendClient: resend.client }
+      ),
+      handleV2Invitations(
+        fixture.makeAcceptRequest(),
+        rec2.res,
+        fixture.executor,
+        fixture.now,
+        { env: fixture.stagingEnv, resendClient: resend.client }
+      ),
+    ]);
+
+    const statuses = [rec1.getStatus(), rec2.getStatus()].sort();
+    assert.deepEqual(statuses, [201, 409]);
+    assert.equal(fixture.db.outboxEvents.size, 1);
+    assert.equal(resend.calls.length, 1);
+
+    const [ev] = Array.from(fixture.db.outboxEvents.values());
+    assert.equal(ev.status, 'sent');
+    assert.equal(ev.attempts, 1);
+
+    // Direct duplicate enqueue attempt for the same user/event must be ignored
+    const duplicateInsert = await enqueueWelcomeEmailTx(fixture.executor, {
+      userId: ev.user_id,
+      companyId: ev.company_id,
+      eventType: WELCOME_EVENT_TYPES_BY_ROLE[role],
+      now: fixture.now,
+    });
+    assert.equal(duplicateInsert, null);
+
+    // Direct duplicate dispatch attempt on the same event must never send twice
+    const extraDispatch = await dispatchHrWelcomeEmail({
+      eventId: ev.id,
+      dbOverride: fixture.executor,
+      env: fixture.stagingEnv,
+      resendClient: resend.client,
+      now: fixture.now,
+    });
+    assert.equal(extraDispatch.attempted, false);
+    assert.equal(extraDispatch.sent, true);
+    assert.equal(resend.calls.length, 1);
+  }
+});
+
+test('5a. Resend error during invitation acceptance does NOT revert account creation and persists failed outbox status safely', async () => {
+  for (const role of ['leader', 'hr', 'admin'] as const) {
+    const fixture = seedInvitationFixture({
+      role,
+      email: `fail.${role}@empresa1.com`,
+      name: `Fail ${role}`,
+    });
+    const resend = createMockResend(async () => ({
+      data: null,
+      error: {
+        name: 'rate_limit_exceeded',
+        message: `Too many requests for key re_secret_999999999 from fail.${role}@empresa1.com`,
+        statusCode: 429,
+      },
+    }));
+    const recorder = createResponseRecorder();
+
+    await handleV2Invitations(
+      fixture.makeAcceptRequest(),
+      recorder.res,
+      fixture.executor,
+      fixture.now,
+      { env: fixture.stagingEnv, resendClient: resend.client }
+    );
+
+    assert.equal(recorder.getStatus(), 201);
+    const createdUserId = (recorder.getJson().user as { id: string }).id;
+    assert.equal(fixture.db.users.get(createdUserId)?.status, 'active');
+    assert.equal(fixture.db.invitations.get(fixture.invitationId)?.status, 'accepted');
+
+    const events = Array.from(fixture.db.outboxEvents.values());
+    assert.equal(events.length, 1);
+    assert.equal(events[0].event_type, WELCOME_EVENT_TYPES_BY_ROLE[role]);
+    assert.equal(events[0].status, 'failed');
+    assert.equal(events[0].attempts, 1);
+    assert.equal(events[0].provider_email_id, null);
+    assert.equal(events[0].sent_at, null);
+    assert.equal(events[0].last_error_code, 'RATE_LIMIT_EXCEEDED');
+    assert.ok(events[0].last_error_message);
+    assert.ok(!events[0].last_error_message!.includes('re_secret_999999999'));
+    assert.ok(!events[0].last_error_message!.includes(`fail.${role}@empresa1.com`));
+  }
+});
+
+test('5b. Missing RESEND_API_KEY during invitation acceptance does NOT block 201 Created and persists failed outbox record', async () => {
+  for (const role of ['leader', 'hr', 'admin'] as const) {
+    const fixture = seedInvitationFixture({
+      role,
+      email: `nokey.${role}@empresa1.com`,
+      name: `NoKey ${role}`,
+    });
+    const recorder = createResponseRecorder();
+
+    const envWithoutKey: NodeJS.ProcessEnv = {
+      ...fixture.stagingEnv,
+      RESEND_API_KEY: '',
+    };
+
+    await handleV2Invitations(
+      fixture.makeAcceptRequest(),
+      recorder.res,
+      fixture.executor,
+      fixture.now,
+      { env: envWithoutKey }
+    );
+
+    assert.equal(recorder.getStatus(), 201);
+    const createdUserId = (recorder.getJson().user as { id: string }).id;
+    assert.equal(fixture.db.users.get(createdUserId)?.status, 'active');
+    assert.equal(fixture.db.invitations.get(fixture.invitationId)?.status, 'accepted');
+
+    const events = Array.from(fixture.db.outboxEvents.values());
+    assert.equal(events.length, 1);
+    assert.equal(events[0].status, 'failed');
+    assert.equal(events[0].attempts, 1);
+    assert.equal(events[0].last_error_code, 'RESEND_API_KEY_NOT_CONFIGURED');
+  }
+});
+
+test('6. Recipient email always comes from persisted PostgreSQL user/invitation record, ignoring spoofed body email', async () => {
+  const fixture = seedInvitationFixture({
     role: 'hr',
-    email: 'rh.adminretry@empresa1.com',
-    isProfileCompleted: false,
+    email: 'RH.Oficial@Empresa1.com',
+    name: 'Laura Talento',
   });
-  const { makeRetryRequest } = addAdminActorToFixture(fixture, 'admin');
+  const resend = createMockResend();
+  const recorder = createResponseRecorder();
 
-  let failFirst = true;
-  const resend = createMockResend(async () => {
-    if (failFirst) {
-      failFirst = false;
-      return { data: null, error: { name: 'application_error', message: 'Transient error', statusCode: 500 } };
-    }
-    return { data: { id: 're_admin_retry_2' }, error: null };
-  });
-
-  const completeRec = createResponseRecorder();
-  await handleV2Users(
-    fixture.makeCompleteProfileRequest(),
-    completeRec.res,
+  await handleV2Invitations(
+    fixture.makeAcceptRequest({
+      email: 'spoofed.attacker@evil.example',
+      to: 'spoofed2@evil.example',
+    }),
+    recorder.res,
     fixture.executor,
     fixture.now,
     { env: fixture.stagingEnv, resendClient: resend.client }
   );
-  assert.equal(completeRec.getStatus(), 200);
-  const [event] = Array.from(fixture.db.outboxEvents.values());
-  assert.equal(event.status, 'failed');
 
-  const retryRec = createResponseRecorder();
-  await handleV2Users(
-    makeRetryRequest({
-      body: {
-        email: 'attacker@evil.example',
-        to: ['attacker@evil.example'],
-        subject: 'Spoofed subject',
-      },
-    }),
-    retryRec.res,
-    fixture.executor,
-    new Date(fixture.now.getTime() + 60_000),
-    { env: fixture.stagingEnv, resendClient: resend.client }
-  );
-
-  assert.equal(retryRec.getStatus(), 200);
-  const body = retryRec.getJson();
-  assert.equal(body.success, true);
-  assert.equal((body.result as { sent: boolean }).sent, true);
-  assert.equal(resend.calls.length, 2);
-  assert.deepEqual(resend.calls[1].payload.to, ['rh.adminretry@empresa1.com']);
-  assert.equal(
-    resend.calls[1].options?.idempotencyKey,
-    `hr-welcome:${event.id}`
-  );
-  assert.equal(fixture.db.outboxEvents.get(event.id)?.status, 'sent');
-  assert.equal(fixture.db.outboxEvents.get(event.id)?.attempts, 2);
-
-  // Event already sent must never be sent again by admin retry
-  const repeatRec = createResponseRecorder();
-  await handleV2Users(
-    makeRetryRequest(),
-    repeatRec.res,
-    fixture.executor,
-    new Date(fixture.now.getTime() + 120_000),
-    { env: fixture.stagingEnv, resendClient: resend.client }
-  );
-  assert.equal(repeatRec.getStatus(), 200);
-  assert.equal(
-    (repeatRec.getJson().result as { attempted: boolean }).attempted,
-    false
-  );
-  assert.equal(resend.calls.length, 2);
+  assert.equal(recorder.getStatus(), 201);
+  assert.equal(resend.calls.length, 1);
+  assert.deepEqual(resend.calls[0].payload.to, ['rh.oficial@empresa1.com']);
 });
 
-test('11. Unauthorized users (leader, hr, unauthenticated, or missing CSRF) cannot trigger admin retry', async () => {
+test('7. Authorized admin retries failed welcome events for leader, hr, and admin via POST ?action=retry-hr-welcome preserving idempotencyKey and ignoring spoofed email', async () => {
+  for (const role of ['leader', 'hr', 'admin'] as const) {
+    const fixture = seedInvitationFixture({
+      role,
+      email: `retry.${role}@empresa1.com`,
+      name: `Retry ${role}`,
+    });
+    const { makeRetryRequest } = addAdminActorToFixture(fixture, 'admin');
+
+    let failFirst = true;
+    const resend = createMockResend(async () => {
+      if (failFirst) {
+        failFirst = false;
+        return {
+          data: null,
+          error: {
+            name: 'application_error',
+            message: 'Transient error',
+            statusCode: 500,
+          },
+        };
+      }
+      return { data: { id: `re_admin_retry_${role}` }, error: null };
+    });
+
+    const acceptRec = createResponseRecorder();
+    await handleV2Invitations(
+      fixture.makeAcceptRequest(),
+      acceptRec.res,
+      fixture.executor,
+      fixture.now,
+      { env: fixture.stagingEnv, resendClient: resend.client }
+    );
+    assert.equal(acceptRec.getStatus(), 201);
+    const createdUserId = (acceptRec.getJson().user as { id: string }).id;
+    const [event] = Array.from(fixture.db.outboxEvents.values());
+    assert.equal(event.event_type, WELCOME_EVENT_TYPES_BY_ROLE[role]);
+    assert.equal(event.status, 'failed');
+
+    const retryRec = createResponseRecorder();
+    await handleV2Users(
+      makeRetryRequest({
+        userId: createdUserId,
+        body: {
+          email: 'attacker@evil.example',
+          to: ['attacker@evil.example'],
+          subject: 'Spoofed subject',
+        },
+      }),
+      retryRec.res,
+      fixture.executor,
+      new Date(fixture.now.getTime() + 60_000),
+      { env: fixture.stagingEnv, resendClient: resend.client }
+    );
+
+    assert.equal(retryRec.getStatus(), 200);
+    const body = retryRec.getJson();
+    assert.equal(body.success, true);
+    assert.equal((body.result as { sent: boolean }).sent, true);
+    assert.equal(resend.calls.length, 2);
+    assert.deepEqual(resend.calls[1].payload.to, [`retry.${role}@empresa1.com`]);
+    assert.equal(
+      resend.calls[1].options?.idempotencyKey,
+      `hr-welcome:${event.id}`
+    );
+    assert.equal(fixture.db.outboxEvents.get(event.id)?.status, 'sent');
+    assert.equal(fixture.db.outboxEvents.get(event.id)?.attempts, 2);
+
+    // Event already sent must never be sent again by admin retry
+    const repeatRec = createResponseRecorder();
+    await handleV2Users(
+      makeRetryRequest({ userId: createdUserId }),
+      repeatRec.res,
+      fixture.executor,
+      new Date(fixture.now.getTime() + 120_000),
+      { env: fixture.stagingEnv, resendClient: resend.client }
+    );
+    assert.equal(repeatRec.getStatus(), 200);
+    assert.equal(
+      (repeatRec.getJson().result as { attempted: boolean }).attempted,
+      false
+    );
+    assert.equal(resend.calls.length, 2);
+  }
+});
+
+test('8. Unauthorized users (leader, hr, unauthenticated, or missing CSRF) cannot trigger admin retry', async () => {
   const fixture = seedFixture({
     role: 'hr',
     email: 'rh.authcheck@empresa1.com',
@@ -1280,11 +1366,11 @@ test('11. Unauthorized users (leader, hr, unauthenticated, or missing CSRF) cann
   assert.equal(fixture.db.outboxEvents.get(eventId)?.attempts, 1);
 });
 
-test('12. Recent sending event cannot be claimed, while expired sending lease can be recovered atomically by one concurrent caller', async () => {
+test('9. Recent sending event cannot be claimed, while expired sending lease can be recovered atomically by one concurrent caller', async () => {
   const fixture = seedFixture({
-    role: 'hr',
-    email: 'rh.stale@empresa1.com',
-    isProfileCompleted: true,
+    role: 'leader',
+    email: 'leader.stale@empresa1.com',
+    isProfileCompleted: false,
   });
   const { makeRetryRequest } = addAdminActorToFixture(fixture, 'admin');
   const eventId = '11111111-1111-4000-8000-000000000101';
@@ -1294,7 +1380,7 @@ test('12. Recent sending event cannot be claimed, while expired sending lease ca
     id: eventId,
     user_id: fixture.userId,
     company_id: fixture.companyId,
-    event_type: HR_WELCOME_EVENT_TYPE,
+    event_type: LEADER_WELCOME_EVENT_TYPE,
     status: 'sending',
     attempts: 1,
     provider_email_id: null,
@@ -1310,7 +1396,6 @@ test('12. Recent sending event cannot be claimed, while expired sending lease ca
     return { data: { id: 're_recovered_1' }, error: null };
   });
 
-  // Recent sending (2 minutes < 5 minutes lease) -> must NOT be claimed
   const tooEarlyNow = new Date(fixture.now.getTime() + 2 * 60 * 1000);
   const earlyRec = createResponseRecorder();
   await handleV2Users(
@@ -1324,7 +1409,6 @@ test('12. Recent sending event cannot be claimed, while expired sending lease ca
   assert.equal(earlyRec.getJson().error, 'HR_WELCOME_DISPATCH_IN_PROGRESS');
   assert.equal(resend.calls.length, 0);
 
-  // Expired sending (6 minutes >= 5 minutes lease) -> two concurrent callers race; only 1 wins
   const expiredNow = new Date(
     fixture.now.getTime() + HR_WELCOME_SENDING_LEASE_MS + 60_000
   );
@@ -1358,11 +1442,11 @@ test('12. Recent sending event cannot be claimed, while expired sending lease ca
   assert.equal(fixture.db.outboxEvents.get(eventId)?.attempts, 2);
 });
 
-test('13. Max retry attempts limit blocks further retries without calling Resend', async () => {
+test('10. Max retry attempts limit blocks further retries without calling Resend', async () => {
   const fixture = seedFixture({
-    role: 'hr',
-    email: 'rh.maxattempts@empresa1.com',
-    isProfileCompleted: true,
+    role: 'admin',
+    email: 'admin.maxattempts@empresa1.com',
+    isProfileCompleted: false,
   });
   const { makeRetryRequest } = addAdminActorToFixture(fixture, 'admin');
   const eventId = '11111111-1111-4000-8000-000000000102';
@@ -1371,7 +1455,7 @@ test('13. Max retry attempts limit blocks further retries without calling Resend
     id: eventId,
     user_id: fixture.userId,
     company_id: fixture.companyId,
-    event_type: HR_WELCOME_EVENT_TYPE,
+    event_type: ADMIN_WELCOME_EVENT_TYPE,
     status: 'failed',
     attempts: HR_WELCOME_MAX_ATTEMPTS,
     provider_email_id: null,
@@ -1401,11 +1485,11 @@ test('13. Max retry attempts limit blocks further retries without calling Resend
   );
 });
 
-test('14. Sending event older than 24h is blocked for manual admin review and never claimed or resent, while <=24h recovers normally', async () => {
+test('11. Sending event older than 24h is blocked for manual admin review and never claimed or resent, while <=24h recovers normally', async () => {
   const fixture = seedFixture({
     role: 'hr',
     email: 'rh.over24h@empresa1.com',
-    isProfileCompleted: true,
+    isProfileCompleted: false,
   });
   const { makeRetryRequest } = addAdminActorToFixture(fixture, 'admin');
   const eventId = '11111111-1111-4000-8000-000000000103';
@@ -1431,7 +1515,6 @@ test('14. Sending event older than 24h is blocked for manual admin review and ne
     fixture.now.getTime() + HR_WELCOME_SENDING_IDEMPOTENCY_WINDOW_MS + 1000
   );
 
-  // Also ensure session remains valid at over24hNow (within 30d absolute expiry)
   const adminSess = fixture.db.sessions.get('sess_admin')!;
   adminSess.expires_at = new Date(over24hNow.getTime() + 60 * 60 * 1000).toISOString();
   adminSess.absolute_expires_at = new Date(over24hNow.getTime() + 24 * 60 * 60 * 1000).toISOString();
@@ -1462,7 +1545,6 @@ test('14. Sending event older than 24h is blocked for manual admin review and ne
   assert.equal(fixture.db.outboxEvents.get(eventId)?.status, 'sending');
   assert.equal(fixture.db.outboxEvents.get(eventId)?.attempts, 1);
 
-  // Direct dispatchHrWelcomeEmail on >24h sending must also refuse without claiming
   const directBlocked = await dispatchHrWelcomeEmail({
     eventId,
     dbOverride: fixture.executor,
@@ -1476,7 +1558,6 @@ test('14. Sending event older than 24h is blocked for manual admin review and ne
   assert.equal(resend.calls.length, 0);
   assert.equal(fixture.db.outboxEvents.get(eventId)?.attempts, 1);
 
-  // Boundary check: sending expired >5m and within 24h (23h 59m) still recovers normally
   const within24hNow = new Date(
     fixture.now.getTime() + HR_WELCOME_SENDING_IDEMPOTENCY_WINDOW_MS - 60_000
   );
@@ -1498,293 +1579,7 @@ test('14. Sending event older than 24h is blocked for manual admin review and ne
   assert.equal(fixture.db.outboxEvents.get(eventId)?.attempts, 2);
 });
 
-function seedInvitationFixture(options: {
-  role: UserRole;
-  email: string;
-}) {
-  const fixture = seedFixture({
-    role: 'admin',
-    email: 'existing.admin@empresa1.com',
-    isProfileCompleted: true,
-    name: 'Admin Existente',
-  });
-  const rawToken = `inv_tok_${options.role}_secret_123456`;
-  const invitationId = `inv_${options.role}_1`;
-
-  fixture.db.invitations.set(invitationId, {
-    id: invitationId,
-    company_id: fixture.companyId,
-    email: options.email,
-    role: options.role,
-    token_hash: sha256Hex(rawToken),
-    status: 'pending',
-    invited_by_user_id: fixture.userId,
-    accepted_by_user_id: null,
-    expires_at: new Date(fixture.now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString(),
-    accepted_at: null,
-    revoked_at: null,
-    created_at: fixture.now.toISOString(),
-  });
-
-  const makeAcceptRequest = (
-    bodyOverrides: Record<string, unknown> = {}
-  ): HttpHandlerRequest => ({
-    method: 'POST',
-    url: '/api/v2/invitations?action=accept',
-    headers: {
-      origin: 'https://lidacta-git-staging-hola-6114.vercel.app',
-      host: 'lidacta-git-staging-hola-6114.vercel.app',
-    },
-    body: {
-      token: rawToken,
-      name: 'Sofía Administradora',
-      password: 'StrongPassword#2026!',
-      ...bodyOverrides,
-    },
-  });
-
-  return {
-    ...fixture,
-    invitationId,
-    rawToken,
-    makeAcceptRequest,
-  };
-}
-
-test('15. Admin invitation acceptance enqueues admin_welcome_activated and sends welcome email, while leader/hr accept does not', async () => {
-  const adminFix = seedInvitationFixture({
-    role: 'admin',
-    email: 'nuevo.admin@empresa1.com',
-  });
-  const resend = createMockResend();
-  const acceptRec = createResponseRecorder();
-
-  await handleV2Invitations(
-    adminFix.makeAcceptRequest(),
-    acceptRec.res,
-    adminFix.executor,
-    adminFix.now,
-    { env: adminFix.stagingEnv, resendClient: resend.client }
-  );
-
-  assert.equal(acceptRec.getStatus(), 201);
-  const acceptJson = acceptRec.getJson();
-  assert.equal(acceptJson.success, true);
-  const createdUser = acceptJson.user as { id: string; role: UserRole; email: string };
-  assert.equal(createdUser.role, 'admin');
-  assert.equal(createdUser.email, 'nuevo.admin@empresa1.com');
-
-  assert.equal(adminFix.db.outboxEvents.size, 1);
-  assert.equal(resend.calls.length, 1);
-
-  const [ev] = Array.from(adminFix.db.outboxEvents.values());
-  assert.equal(ev.event_type, ADMIN_WELCOME_EVENT_TYPE);
-  assert.equal(ev.user_id, createdUser.id);
-  assert.equal(ev.status, 'sent');
-  assert.equal(ev.attempts, 1);
-
-  const call = resend.calls[0];
-  assert.deepEqual(call.payload.to, ['nuevo.admin@empresa1.com']);
-  assertProductionVisualDesign(call.payload.html);
-  assert.match(call.payload.subject, /Panel de Administración/);
-  assert.match(call.payload.html, /Administrador/);
-  assert.match(call.payload.html, /panel de administración/i);
-  assert.match(call.payload.html, /Control Organizacional y Gobernanza/);
-  assert.ok(
-    call.payload.html.includes('https://lidacta-git-staging-hola-6114.vercel.app/')
-  );
-  assert.match(call.payload.text, /Control Organizacional y Gobernanza/);
-  assert.ok(
-    call.payload.text.includes('https://lidacta-git-staging-hola-6114.vercel.app/')
-  );
-  assert.equal(call.options?.idempotencyKey, `hr-welcome:${ev.id}`);
-
-  // Leader & HR invitations wait until complete-profile; accept must NOT send welcome email
-  for (const role of ['leader', 'hr'] as const) {
-    const otherFix = seedInvitationFixture({
-      role,
-      email: `nuevo.${role}@empresa1.com`,
-    });
-    const otherResend = createMockResend();
-    const otherRec = createResponseRecorder();
-
-    await handleV2Invitations(
-      otherFix.makeAcceptRequest({ name: `Nuevo ${role}` }),
-      otherRec.res,
-      otherFix.executor,
-      otherFix.now,
-      { env: otherFix.stagingEnv, resendClient: otherResend.client }
-    );
-
-    assert.equal(otherRec.getStatus(), 201);
-    assert.equal(otherFix.db.outboxEvents.size, 0);
-    assert.equal(otherResend.calls.length, 0);
-  }
-});
-
-test('16. Resend failure or missing RESEND_API_KEY during Admin invitation acceptance does NOT block 201 Created and recovers via retry-hr-welcome', async () => {
-  const fixture = seedInvitationFixture({
-    role: 'admin',
-    email: 'admin.resendfail@empresa1.com',
-  });
-  let shouldFail = true;
-  const resend = createMockResend(async () => {
-    if (shouldFail) {
-      shouldFail = false;
-      return {
-        data: null,
-        error: { name: 'internal_server_error', message: 'Upstream down', statusCode: 502 },
-      };
-    }
-    return { data: { id: 're_admin_recovered' }, error: null };
-  });
-
-  const acceptRec = createResponseRecorder();
-  await handleV2Invitations(
-    fixture.makeAcceptRequest(),
-    acceptRec.res,
-    fixture.executor,
-    fixture.now,
-    { env: fixture.stagingEnv, resendClient: resend.client }
-  );
-
-  assert.equal(acceptRec.getStatus(), 201);
-  const createdUserId = (acceptRec.getJson().user as { id: string }).id;
-  assert.equal(fixture.db.invitations.get(fixture.invitationId)?.status, 'accepted');
-  assert.equal(fixture.db.outboxEvents.size, 1);
-
-  const [failedEv] = Array.from(fixture.db.outboxEvents.values());
-  assert.equal(failedEv.event_type, ADMIN_WELCOME_EVENT_TYPE);
-  assert.equal(failedEv.status, 'failed');
-  assert.equal(failedEv.attempts, 1);
-
-  // Admin retries via POST ?action=retry-hr-welcome for the newly activated admin
-  const adminToken = 'tok_existing_admin_retry';
-  const adminCsrf = 'csrf_existing_admin_retry';
-  fixture.db.sessions.set('sess_existing_admin', {
-    id: 'sess_existing_admin',
-    user_id: fixture.userId,
-    company_id: fixture.companyId,
-    token_hash: sha256Hex(adminToken),
-    expires_at: new Date(fixture.now.getTime() + 60 * 60 * 1000).toISOString(),
-    absolute_expires_at: new Date(fixture.now.getTime() + 24 * 60 * 60 * 1000).toISOString(),
-    revoked_at: null,
-    last_seen_at: fixture.now.toISOString(),
-  });
-
-  const retryRec = createResponseRecorder();
-  await handleV2Users(
-    {
-      method: 'POST',
-      url: '/api/v2/users?action=retry-hr-welcome',
-      headers: {
-        origin: 'https://lidacta-git-staging-hola-6114.vercel.app',
-        host: 'lidacta-git-staging-hola-6114.vercel.app',
-        cookie: `${SESSION_COOKIE_NAME}=${adminToken}; ${CSRF_COOKIE_NAME}=${adminCsrf}`,
-        'x-csrf-token': adminCsrf,
-      },
-      body: { userId: createdUserId },
-    },
-    retryRec.res,
-    fixture.executor,
-    new Date(fixture.now.getTime() + 60_000),
-    { env: fixture.stagingEnv, resendClient: resend.client }
-  );
-
-  assert.equal(retryRec.getStatus(), 200);
-  const retryBody = retryRec.getJson();
-  assert.equal((retryBody.result as { sent: boolean }).sent, true);
-  assert.equal(fixture.db.outboxEvents.get(failedEv.id)?.status, 'sent');
-  assert.equal(fixture.db.outboxEvents.get(failedEv.id)?.attempts, 2);
-  assert.equal(resend.calls.length, 2);
-  assert.equal(resend.calls[1].options?.idempotencyKey, `hr-welcome:${failedEv.id}`);
-
-  // Also check missing RESEND_API_KEY on accept still returns 201 Created
-  const noKeyFix = seedInvitationFixture({
-    role: 'admin',
-    email: 'admin.nokey@empresa1.com',
-  });
-  const noKeyRec = createResponseRecorder();
-  await handleV2Invitations(
-    noKeyFix.makeAcceptRequest(),
-    noKeyRec.res,
-    noKeyFix.executor,
-    noKeyFix.now,
-    { env: { ...noKeyFix.stagingEnv, RESEND_API_KEY: '' } }
-  );
-  assert.equal(noKeyRec.getStatus(), 201);
-  const [noKeyEv] = Array.from(noKeyFix.db.outboxEvents.values());
-  assert.equal(noKeyEv.status, 'failed');
-  assert.equal(noKeyEv.last_error_code, 'RESEND_API_KEY_NOT_CONFIGURED');
-});
-
-test('17. Admin retry endpoint supports leader events with 5-attempt cap, 5m lease, and >24h manual review block', async () => {
-  const fixture = seedFixture({
-    role: 'leader',
-    email: 'leader.retry@empresa1.com',
-    isProfileCompleted: false,
-  });
-  const { makeRetryRequest } = addAdminActorToFixture(fixture, 'admin');
-
-  let failFirst = true;
-  const resend = createMockResend(async () => {
-    if (failFirst) {
-      failFirst = false;
-      throw new Error('Network error');
-    }
-    return { data: { id: 're_leader_retry_ok' }, error: null };
-  });
-
-  const completeRec = createResponseRecorder();
-  await handleV2Users(
-    fixture.makeCompleteProfileRequest(),
-    completeRec.res,
-    fixture.executor,
-    fixture.now,
-    { env: fixture.stagingEnv, resendClient: resend.client }
-  );
-  assert.equal(completeRec.getStatus(), 200);
-  const [ev] = Array.from(fixture.db.outboxEvents.values());
-  assert.equal(ev.event_type, LEADER_WELCOME_EVENT_TYPE);
-  assert.equal(ev.status, 'failed');
-
-  // Successful retry of failed leader welcome event
-  const retryRec = createResponseRecorder();
-  await handleV2Users(
-    makeRetryRequest(),
-    retryRec.res,
-    fixture.executor,
-    new Date(fixture.now.getTime() + 60_000),
-    { env: fixture.stagingEnv, resendClient: resend.client }
-  );
-  assert.equal(retryRec.getStatus(), 200);
-  assert.equal(fixture.db.outboxEvents.get(ev.id)?.status, 'sent');
-  assert.equal(fixture.db.outboxEvents.get(ev.id)?.attempts, 2);
-
-  // Verify >24h sending block also applies to leader events
-  ev.status = 'sending';
-  ev.updated_at = fixture.now.toISOString();
-  const over24h = new Date(
-    fixture.now.getTime() + HR_WELCOME_SENDING_IDEMPOTENCY_WINDOW_MS + 1000
-  );
-  const adminSess = fixture.db.sessions.get('sess_admin')!;
-  adminSess.expires_at = new Date(over24h.getTime() + 60 * 60 * 1000).toISOString();
-  adminSess.absolute_expires_at = new Date(over24h.getTime() + 24 * 60 * 60 * 1000).toISOString();
-
-  const blockedRec = createResponseRecorder();
-  await handleV2Users(
-    makeRetryRequest(),
-    blockedRec.res,
-    fixture.executor,
-    over24h,
-    { env: fixture.stagingEnv, resendClient: resend.client }
-  );
-  assert.equal(blockedRec.getStatus(), 409);
-  assert.equal(blockedRec.getJson().error, 'HR_WELCOME_MANUAL_REVIEW_REQUIRED');
-  assert.equal(blockedRec.getJson().requiresManualReview, true);
-});
-
-test('18. buildWelcomeEmailContent escapes XSS payloads across all 3 roles and never uses legacy or fallback URLs', () => {
+test('12. buildWelcomeEmailContent escapes XSS payloads across all 3 roles and never uses legacy or fallback URLs', () => {
   const maliciousName = `<script>alert("xss")</script> & 'Ana'`;
   const maliciousCompany = `Acme <img src=x onerror=alert(1)> "Corp"`;
   const stagingUrl = 'https://lidacta-git-staging-hola-6114.vercel.app/';
@@ -1818,5 +1613,3 @@ test('18. buildWelcomeEmailContent escapes XSS payloads across all 3 roles and n
     assert.ok(content.text.includes('Lidacta © 2026'));
   }
 });
-
-

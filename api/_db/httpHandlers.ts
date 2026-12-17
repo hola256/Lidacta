@@ -672,19 +672,12 @@ export async function handleV2Users(
       action === 'complete-profile'
     ) {
       verifyCsrfProtection(req);
-      const outboxCapture: { event: HrWelcomeEmailEventRecord | null } = {
-        event: null,
-      };
       const updatedUser = await withSupabaseTransaction(async (tx) => {
         const { session } = await authenticateFromRequestTx(tx, req, now);
         return updateUserProfileTx(tx, {
           actor: session.actor,
           targetUserId: session.actor.userId,
           markProfileCompleted: true,
-          enqueueHrWelcomeIfFirstCompletion: true,
-          onHrWelcomeEmailEnqueued: (event) => {
-            outboxCapture.event = event;
-          },
           updates: {
             name: body.name,
             position: body.position,
@@ -697,25 +690,6 @@ export async function handleV2Users(
           now,
         });
       }, dbOverride, deps?.env);
-
-      if (outboxCapture.event) {
-        const eventToDispatch = outboxCapture.event;
-        try {
-          await dispatchHrWelcomeEmail({
-            eventId: eventToDispatch.id,
-            requestHeaders: req.headers,
-            dbOverride,
-            env: deps?.env,
-            resendClient: deps?.resendClient,
-            now,
-          });
-        } catch (dispatchErr) {
-          console.error(
-            `[V2 Users] Error inesperado despachando bienvenida RH para evento ${eventToDispatch.id}:`,
-            dispatchErr instanceof Error ? dispatchErr.message : 'UNKNOWN_ERROR'
-          );
-        }
-      }
 
       res.status(200).json({ success: true, user: updatedUser });
       return;
@@ -922,7 +896,7 @@ export async function handleV2Invitations(
             token: String(body.token || ''),
             name: String(body.name || ''),
             password: String(body.password || ''),
-            enqueueAdminWelcome: true,
+            enqueueWelcomeEmail: true,
             onWelcomeEmailEnqueued: (event) => {
               outboxCapture.event = event;
             },
@@ -947,7 +921,7 @@ export async function handleV2Invitations(
           });
         } catch (dispatchErr) {
           console.error(
-            `[V2 Invitations] Error inesperado despachando bienvenida Admin para evento ${eventToDispatch.id}:`,
+            `[V2 Invitations] Error inesperado despachando bienvenida para evento ${eventToDispatch.id}:`,
             dispatchErr instanceof Error ? dispatchErr.message : 'UNKNOWN_ERROR'
           );
         }
