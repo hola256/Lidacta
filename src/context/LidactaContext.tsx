@@ -1193,6 +1193,16 @@ export interface ExecuteTransactionalStageTransitionParams {
     type?: 'success' | 'info' | 'warning' | 'error'
   ) => void;
   setIsSendingMessage?: (sending: boolean) => void;
+  onStageTransitionCommitted?: (
+    committedSession: MentorshipSession,
+    meta: {
+      isEnteringStage5: boolean;
+      isEnteringStage6: boolean;
+      isCompletion: boolean;
+      currentStage: StageNumber;
+      nextStage: StageNumber;
+    }
+  ) => void;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   csrfToken?: string | null;
@@ -1277,6 +1287,7 @@ export async function executeTransactionalStageTransition({
   autoDetectAndLogResources,
   showToast,
   setIsSendingMessage = () => {},
+  onStageTransitionCommitted,
   fetchImpl = fetch,
   timeoutMs = 65000,
   csrfToken,
@@ -1346,25 +1357,39 @@ export async function executeTransactionalStageTransition({
           }
         : null;
 
+      let committedStage6Session: MentorshipSession | null = null;
       commitMentorships((prev) =>
-        prev.map((m) =>
-          m.id === activeCaseId
-            ? {
-                ...m,
-                currentStage: 6 as StageNumber,
-                stageReadyToAdvance: null,
-                status: 'active',
-                stageHistory: computeNextStageHistory(m.stageHistory, current, 6, now, isReopen),
-                actionPlanExecutionStatus: nextStage6Status,
-                stage6ExecutionVerified: false,
-                messages: stage6VerificationIntroMsg
-                  ? [...m.messages, stage6VerificationIntroMsg]
-                  : m.messages,
-                lastActiveAt: now,
-              }
-            : m
-        )
+        prev.map((m) => {
+          if (m.id !== activeCaseId) return m;
+          const updatedStage6Session: MentorshipSession = {
+            ...m,
+            currentStage: 6 as StageNumber,
+            stageReadyToAdvance: null,
+            status: 'active',
+            stageHistory: computeNextStageHistory(m.stageHistory, current, 6, now, isReopen),
+            actionPlanExecutionStatus: nextStage6Status,
+            stage6ExecutionVerified: false,
+            messages: stage6VerificationIntroMsg
+              ? [...m.messages, stage6VerificationIntroMsg]
+              : m.messages,
+            lastActiveAt: now,
+          };
+          committedStage6Session = updatedStage6Session;
+          return updatedStage6Session;
+        })
       );
+
+      const resolvedStage6Session =
+        committedStage6Session as MentorshipSession | null;
+      if (resolvedStage6Session && !resolvedStage6Session.isTestSession) {
+        onStageTransitionCommitted?.(resolvedStage6Session, {
+          isEnteringStage5: false,
+          isEnteringStage6: true,
+          isCompletion: false,
+          currentStage: current,
+          nextStage: 6 as StageNumber,
+        });
+      }
 
       return true;
     }
@@ -1661,6 +1686,19 @@ export async function executeTransactionalStageTransition({
       }
     }
 
+    if (
+      !sessionForPostCommit.isTestSession &&
+      (isEnteringStage5 || isEnteringStage6 || isCompletion || nextStage >= 5 || current === 5)
+    ) {
+      onStageTransitionCommitted?.(sessionForPostCommit, {
+        isEnteringStage5,
+        isEnteringStage6,
+        isCompletion,
+        currentStage: current,
+        nextStage,
+      });
+    }
+
     return true;
   } catch (err) {
     console.error('Error transitioning stage:', err);
@@ -1914,6 +1952,7 @@ interface LidactaContextType {
     sent48h: number;
     sent5d: number;
     sentAdminAlert: number;
+    failed?: number;
   }>;
   triggerStage5FollowUpCheck: () => Promise<void>;
 
@@ -3837,13 +3876,14 @@ El Equipo de Lidacta`;
         return true;
       });
 
+      const leaderMsgTimestamp = new Date().toISOString();
       const leaderMsg = {
         id: `msg_${Date.now()}_lead`,
         caseId: currentCaseId,
         mentorshipId: currentCaseId,
         sender: 'leader' as const,
         text: text.trim(),
-        timestamp: new Date().toISOString(),
+        timestamp: leaderMsgTimestamp,
         stage: currentStage,
         isLeaderVoiceQuote: text.length < 140, // Format short insights nicely
       };
@@ -3856,11 +3896,18 @@ El Equipo de Lidacta`;
                 ...m,
                 stageReadyToAdvance: null,
                 messages: [...(m.messages || []), leaderMsg],
-                lastActiveAt: new Date().toISOString(),
+                lastActiveAt: leaderMsgTimestamp,
               }
             : m
         )
       );
+
+      if (currentStage === 5 && !targetSession.isTestSession) {
+        syncStage5TrackerSnapshot(targetSession, {
+          currentStage: 5,
+          lastActiveAt: leaderMsgTimestamp,
+        });
+      }
 
       const response = await postMentorRespondRequest({
         csrfToken: csrfTokenRef.current || readCsrfCookie(),
@@ -4338,6 +4385,101 @@ El Equipo de Lidacta`;
     return dispatchFinalFeedbackReportEmail(target, target.finalFeedbackReport);
   };
 
+  const syncStage5TrackerSnapshot = (
+    session: MentorshipSession | null | undefined,
+    overrides?: {
+      currentStage?: StageNumber;
+      actionPlan?: MentorshipActionPlan;
+      stage5EnteredAt?: string;
+      lastActiveAt?: string;
+      actionPlanCompleted?: boolean;
+      actionPlanCompletedAt?: string | null;
+      completedStage5At?: string | null;
+    }
+  ) => {
+    if (!session) return;
+    if (
+      session.isTestSession ||
+      session.id.startsWith('ment_qa_') ||
+      session.leaderId === QA_TEST_LEADER_ID
+    ) {
+      return;
+    }
+
+    const verifiedUser = sessionUserRef.current;
+    if (
+      !isAuthenticatedRef.current ||
+      isCheckingSessionRef.current ||
+      !verifiedUser?.id ||
+      isImpersonating
+    ) {
+      return;
+    }
+
+    if (verifiedUser.role === 'hr') return;
+    if (verifiedUser.role === 'leader' && session.leaderId !== verifiedUser.id) return;
+    if (verifiedUser.role !== 'leader' && verifiedUser.role !== 'admin') return;
+
+    const effectiveStage = (overrides?.currentStage ?? session.currentStage) as StageNumber;
+    const effectiveActionPlan = overrides?.actionPlan ?? session.actionPlan;
+    const effectiveStage5EnteredAt =
+      overrides?.stage5EnteredAt ??
+      session.stage5EnteredAt ??
+      effectiveActionPlan?.stage5EnteredAt;
+
+    const hasStage5Data =
+      effectiveStage >= 5 ||
+      Boolean(effectiveStage5EnteredAt) ||
+      Boolean(effectiveActionPlan);
+    if (!hasStage5Data) return;
+
+    const actionPlanCompleted =
+      overrides?.actionPlanCompleted ??
+      Boolean(effectiveActionPlan?.isCompleted);
+    const actionPlanCompletedAt =
+      overrides?.actionPlanCompletedAt !== undefined
+        ? overrides.actionPlanCompletedAt
+        : actionPlanCompleted
+        ? effectiveActionPlan?.completedAt || overrides?.lastActiveAt || new Date().toISOString()
+        : null;
+
+    const stage6Or7FromHistory =
+      session.stageHistory?.find((h) => h.stage === 6 || h.stage === 7)?.enteredAt || null;
+    const completedStage5At =
+      overrides?.completedStage5At !== undefined
+        ? overrides.completedStage5At
+        : effectiveStage >= 6
+        ? stage6Or7FromHistory || overrides?.lastActiveAt || new Date().toISOString()
+        : null;
+
+    const csrfToken = csrfTokenRef.current || readCsrfCookie();
+    fetch('/api/v2/stage5-followups', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
+      },
+      body: JSON.stringify({
+        action: 'sync',
+        mentorshipId: session.id,
+        leaderId: session.leaderId,
+        companyId: session.companyId,
+        currentStage: effectiveStage,
+        challengeTitle: session.title,
+        actionPlan: effectiveActionPlan,
+        stage5EnteredAt: effectiveStage5EnteredAt || session.startedAt,
+        lastActiveAt: overrides?.lastActiveAt ?? session.lastActiveAt ?? new Date().toISOString(),
+        actionPlanCompleted,
+        actionPlanCompletedAt,
+        completedStage5At,
+        isTestSession: false,
+      }),
+    }).catch((err) => {
+      console.warn('[LIDACTA Stage5 Sync] Error no bloqueante al sincronizar Etapa 5:', err);
+    });
+  };
+
   const advanceStage = async (targetStage?: StageNumber): Promise<boolean> => {
     if (!activeMentorship) return false;
     return executeTransactionalStageTransition({
@@ -4355,6 +4497,9 @@ El Equipo de Lidacta`;
       autoDetectAndLogResources,
       showToast,
       setIsSendingMessage,
+      onStageTransitionCommitted: (committedSession) => {
+        syncStage5TrackerSnapshot(committedSession);
+      },
       csrfToken: csrfTokenRef.current || readCsrfCookie(),
     });
   };
@@ -4362,17 +4507,26 @@ El Equipo de Lidacta`;
   const setStageReadyToAdvance = (stage: StageNumber | null) => {
     if (!activeMentorship) return;
     const currentCaseId = activeMentorship.id;
+    const latestSession =
+      mentorshipsRef.current.find((m) => m.id === currentCaseId) || activeMentorship;
+    const now = new Date().toISOString();
     commitMentorships((prev) =>
       prev.map((m) =>
         m.id === currentCaseId
           ? {
               ...m,
               stageReadyToAdvance: stage,
-              lastActiveAt: new Date().toISOString(),
+              lastActiveAt: now,
             }
           : m
       )
     );
+    if (latestSession.currentStage === 5 && !latestSession.isTestSession) {
+      syncStage5TrackerSnapshot(latestSession, {
+        currentStage: 5,
+        lastActiveAt: now,
+      });
+    }
   };
 
   const updateActionPlan = (plan: MentorshipSession['actionPlan']): boolean => {
@@ -4418,6 +4572,17 @@ El Equipo de Lidacta`;
 
     // Create action reminder notification for leader (only for real sessions)
     if (!latestSession.isTestSession) {
+      syncStage5TrackerSnapshot(latestSession, {
+        currentStage: Math.max(5, latestSession.currentStage) as StageNumber,
+        actionPlan: updatedPlan,
+        stage5EnteredAt: stage5Time,
+        lastActiveAt: now,
+        actionPlanCompleted: Boolean(updatedPlan.isCompleted),
+        actionPlanCompletedAt: updatedPlan.isCompleted
+          ? updatedPlan.completedAt || now
+          : null,
+      });
+
       const reminderNotif: NotificationItem = {
         id: `notif_${Date.now()}_reminder`,
         recipientRole: 'leader',
@@ -4441,10 +4606,10 @@ El Equipo de Lidacta`;
   };
 
   /**
-   * Procesa de forma automatizada los correos de acompañamiento de Etapa 5 (48h y 5 días)
-   * y despacha la alerta de inactividad de 8 días para la Administradora (hola@lidacta.com).
+   * Ejecuta bajo demanda el procesamiento de seguimientos de Etapa 5 en PostgreSQL/Resend
+   * (exclusivo para Administrador autenticado; el Cron horario corre automáticamente en el servidor).
    */
-  const checkAndProcessStage5FollowUps = async (options?: {
+  const checkAndProcessStage5FollowUps = async (_options?: {
     simulatedNow?: string;
     force?: boolean;
   }): Promise<{
@@ -4452,6 +4617,7 @@ El Equipo de Lidacta`;
     sent48h: number;
     sent5d: number;
     sentAdminAlert: number;
+    failed?: number;
   }> => {
     if (
       !shouldAutoProcessStage5FollowUps({
@@ -4465,272 +4631,58 @@ El Equipo de Lidacta`;
         sent48h: 0,
         sent5d: 0,
         sentAdminAlert: 0,
+        failed: 0,
       };
     }
 
-    const currentTimeMs = options?.simulatedNow
-      ? new Date(options.simulatedNow).getTime()
-      : Date.now();
-    let sent48hCount = 0;
-    let sent5dCount = 0;
-    let sentAdminAlertCount = 0;
-    let processedCount = 0;
-
-    const newNotifications: NotificationItem[] = [];
-    const newSystemAlerts: SystemAlertItem[] = [];
-
-    const updatedMentorships = await Promise.all(
-      mentorships.map(async (session) => {
-        // Excluir sesiones de prueba QA de seguimientos automáticos y alertas de inactividad
+    // Exclusión explícita de sesiones de prueba QA antes de consultar o sincronizar estado
+    const eligibleLocalSessions = mentorships
+      .map((session) => {
         if (session.isTestSession) return session;
-
-        // Evaluar si la sesión está en etapa 5 o tiene plan de acción registrado
-        const hasStage5 =
-          session.currentStage === 5 ||
-          Boolean(session.stage5EnteredAt) ||
-          Boolean(session.actionPlan?.stage5EnteredAt) ||
-          session.stageHistory.some((h) => h.stage === 5);
-
-        if (!hasStage5) return session;
-        processedCount++;
-
-        const stage5TimeStr =
-          session.stage5EnteredAt ||
-          session.actionPlan?.stage5EnteredAt ||
-          session.stageHistory.find((h) => h.stage === 5)?.enteredAt ||
-          session.startedAt;
-        const stage5TimeMs = new Date(stage5TimeStr).getTime();
-        const elapsedHours = Math.max(0, (currentTimeMs - stage5TimeMs) / (1000 * 60 * 60));
-        const elapsedDays = elapsedHours / 24;
-
-        // Recuperar detalles del perfil del líder
-        const leaderUser = allUsers.find(
-          (u) =>
-            u.id === session.leaderId ||
-            (u.email && session.leaderId && u.id.toLowerCase() === session.leaderId.toLowerCase())
-        );
-        const leaderEmail =
-          leaderUser?.email ||
-          (session.leaderName
-            ? `${session.leaderName.toLowerCase().replace(/\s+/g, '.')}@${(session.companyName || 'empresa').toLowerCase().replace(/\s+/g, '')}.com`
-            : 'lider@empresa.com');
-        const leaderPosition = leaderUser?.position || 'Líder Operativo';
-        const leaderArea = leaderUser?.area || session.leaderArea || 'Operaciones';
-        const leaderWhatsapp = leaderUser?.whatsapp || '+52 55 9876 5432';
-        const nowIso = new Date(currentTimeMs).toISOString();
-
-        let updatedSession = { ...session };
-        let actionPlanUpdated = session.actionPlan ? { ...session.actionPlan } : undefined;
-
-        // 1. Correo 1 (a las 48 horas): Asunto de apoyo continuo para revisar el primer paso del compromiso del líder.
-        const alreadySent48h = session.email48hSent || session.actionPlan?.email48hSent;
-        if ((elapsedHours >= 48 || options?.force) && !alreadySent48h) {
-          try {
-            await emailService.sendStage5FollowUp48h({
-              leaderId: leaderUser?.id || session.leaderId,
-              leaderEmail,
-              leaderName: session.leaderName,
-              companyId: session.companyId || leaderUser?.companyId,
-              companyName: session.companyName,
-              mentorshipId: session.id,
-              challengeTitle: session.title,
-              stage5EnteredAt: stage5TimeStr,
-              actionPlan: session.actionPlan,
-            });
-            sent48hCount++;
-            updatedSession.email48hSent = true;
-            updatedSession.email48hSentAt = nowIso;
-            if (actionPlanUpdated) {
-              actionPlanUpdated.email48hSent = true;
-              actionPlanUpdated.email48hSentAt = nowIso;
-            }
-
-            newNotifications.push({
-              id: `notif_${Date.now()}_stage5_48h_${session.id}`,
-              recipientRole: 'leader',
-              recipientUserId: session.leaderId,
-              companyId: session.companyId,
-              title: 'Apoyo continuo Lidacta (48 hrs tras tu plan)',
-              message: `${session.leaderName}, han transcurrido 48 horas desde tu plan de acción. Estamos contigo para acompañarte en tu primer paso con "${session.actionPlan?.what || session.title}".`,
-              type: 'stage5_followup',
-              timestamp: nowIso,
-              read: false,
-              emailSimulated: {
-                from: 'Lidacta <notificaciones@taniapadierna.com>',
-                to: leaderEmail,
-                replyTo: 'hola@lidacta.com',
-                subject: 'Apoyo continuo para revisar el primer paso de tu compromiso en Lidacta',
-                bodyText: `¡Hola ${session.leaderName}!\n\nHan transcurrido 48 horas desde que definiste tu plan de acción en Lidacta para tu desafío: "${session.title}".\n\n• ¿Qué harás?: ${session.actionPlan?.what || 'Conversación 1 a 1'}\n• ¿Cuándo?: ${session.actionPlan?.when || 'Esta semana'}\n• ¿Con quién?: ${session.actionPlan?.withWhom || 'Equipo'}\n• ¿Cómo?: ${session.actionPlan?.how || 'Diálogo directo y constructivo'}\n• Qué vas a cuidar: ${session.actionPlan?.careReminders || 'Escucha activa'}\n\nRecuerda: El liderazgo se forja en las conversaciones reales del día a día.`,
-                realEmailSent: true,
-              },
-            });
-          } catch (e) {
-            console.error('Error dispatching stage 5 48h follow-up:', e);
-          }
-        }
-
-        // 2. Correo 2 (a los 5 días): Asunto de seguimiento previo para consolidar avances antes de pasar a la Etapa 6.
-        const alreadySent5d = session.email5dSent || session.actionPlan?.email5dSent;
-        if ((elapsedDays >= 5 || options?.force) && !alreadySent5d) {
-          try {
-            await emailService.sendStage5FollowUp5d({
-              leaderId: leaderUser?.id || session.leaderId,
-              leaderEmail,
-              leaderName: session.leaderName,
-              companyId: session.companyId || leaderUser?.companyId,
-              companyName: session.companyName,
-              mentorshipId: session.id,
-              challengeTitle: session.title,
-              stage5EnteredAt: stage5TimeStr,
-              actionPlan: session.actionPlan,
-            });
-            sent5dCount++;
-            updatedSession.email5dSent = true;
-            updatedSession.email5dSentAt = nowIso;
-            if (actionPlanUpdated) {
-              actionPlanUpdated.email5dSent = true;
-              actionPlanUpdated.email5dSentAt = nowIso;
-            }
-
-            newNotifications.push({
-              id: `notif_${Date.now()}_stage5_5d_${session.id}`,
-              recipientRole: 'leader',
-              recipientUserId: session.leaderId,
-              companyId: session.companyId,
-              title: 'Seguimiento de avances hacia la Etapa 6 (5 días)',
-              message: `${session.leaderName}, es momento de consolidar avances de tu compromiso antes de pasar a la Etapa 6 (Aprender y reflexionar).`,
-              type: 'stage5_followup',
-              timestamp: nowIso,
-              read: false,
-              emailSimulated: {
-                from: 'Lidacta <notificaciones@taniapadierna.com>',
-                to: leaderEmail,
-                replyTo: 'hola@lidacta.com',
-                subject: 'Seguimiento de tu plan de acción en Lidacta: consolidando avances hacia la Etapa 6',
-                bodyText: `¡Hola ${session.leaderName}!\n\nHan transcurrido 5 días desde que estableciste tu plan de acción en Lidacta.\n\nEs un excelente momento para hacer una pausa previa: ¿pudiste llevar a cabo la acción acordada? ¿Qué funcionó y qué respuestas observaste en tu equipo?\n\nTe invitamos a ingresar a Lidacta para concluir tu plan y avanzar a la Etapa 6.`,
-                realEmailSent: true,
-              },
-            });
-          } catch (e) {
-            console.error('Error dispatching stage 5 5d follow-up:', e);
-          }
-        }
-
-        // 3. Alerta de Inactividad para la Administradora (a partir del Día 8):
-        // Si transcurren 8 días calendario tras finalizar la Etapa 5 sin que el líder haya ingresado a la plataforma
-        // o interactuado con Lidacta, envía un correo automático de alerta a hola@lidacta.com.
-        // Contenido de la alerta: Nombre del Líder, Empresa, Fecha del último acceso, Etapa actual (Etapa 5) y resumen breve de su compromiso no finalizado.
-        const lastActiveTimeMs = new Date(session.lastActiveAt || stage5TimeStr).getTime();
-        const daysSinceLastActive = Math.max(0, (currentTimeMs - lastActiveTimeMs) / (1000 * 60 * 60 * 24));
-        const isInactiveInStage5 =
-          session.currentStage === 5 &&
-          (daysSinceLastActive >= 8 || elapsedDays >= 8 || options?.force);
-        const alreadySentAdminAlert =
-          session.adminInactivityAlertSent || session.actionPlan?.adminInactivityAlertSent;
-
-        if (isInactiveInStage5 && !alreadySentAdminAlert) {
-          try {
-            const lastActiveDate = new Date(session.lastActiveAt || stage5TimeStr);
-            const lastActiveFormatted = `${lastActiveDate.toLocaleDateString('es-MX', {
-              day: '2-digit',
-              month: 'long',
-              year: 'numeric',
-            })}, ${lastActiveDate.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' })} hrs`;
-
-            await emailService.sendStage5InactivityAlertToAdmin({
-              leaderId: leaderUser?.id || session.leaderId,
-              leaderEmail,
-              leaderName: session.leaderName,
-              companyId: session.companyId || leaderUser?.companyId,
-              companyName: session.companyName,
-              mentorshipId: session.id,
-              challengeTitle: session.title,
-              leaderPosition,
-              leaderArea,
-              leaderWhatsapp,
-              lastActiveAt: session.lastActiveAt,
-              lastActiveFormatted,
-              stage5EnteredAt: stage5TimeStr,
-              actionPlan: session.actionPlan,
-            });
-            sentAdminAlertCount++;
-            updatedSession.adminInactivityAlertSent = true;
-            updatedSession.adminInactivityAlertSentAt = nowIso;
-            if (actionPlanUpdated) {
-              actionPlanUpdated.adminInactivityAlertSent = true;
-              actionPlanUpdated.adminInactivityAlertSentAt = nowIso;
-            }
-
-            newNotifications.push({
-              id: `notif_${Date.now()}_stage5_inactivity_${session.id}`,
-              recipientRole: 'admin',
-              companyId: session.companyId,
-              title: `🚨 Alerta de Inactividad (Día 8): ${session.leaderName} en Etapa 5`,
-              message: `Han transcurrido más de 8 días sin actividad en la plataforma desde que ${session.leaderName} (${session.companyName}) definió su compromiso en la Etapa 5.`,
-              type: 'inactivity_alert',
-              timestamp: nowIso,
-              read: false,
-              emailSimulated: {
-                from: 'Lidacta <notificaciones@taniapadierna.com>',
-                to: 'hola@lidacta.com',
-                replyTo: leaderEmail,
-                subject: `🚨 Alerta de Inactividad (Día 8): ${session.leaderName} (${session.companyName}) sin avances en Etapa 5`,
-                bodyText: `Estimada Tania,\n\nEl sistema de monitoreo de Lidacta ha detectado que han transcurrido 8 días calendario desde que ${session.leaderName} definió su compromiso en la Etapa 5 sin que haya ingresado a la plataforma ni registrado avances hacia la Etapa 6.\n\n📋 DATOS DEL LÍDER E INACTIVIDAD:\n• Nombre del Líder: ${session.leaderName}\n• Empresa: ${session.companyName}\n• Puesto / Área: ${leaderPosition} (Área: ${leaderArea})\n• Fecha del último acceso: ${lastActiveFormatted}\n• Etapa actual: Etapa 5 (Compromiso y Plan de Acción)\n• Desafío en curso: "${session.title}"\n\n⚠️ RESUMEN BREVE DE SU COMPROMISO NO FINALIZADO:\n• Acción comprometida: ${session.actionPlan?.what || 'Conversación de liderazgo'}\n• Fecha prevista: ${session.actionPlan?.when || 'No especificada'}\n• Con quién: ${session.actionPlan?.withWhom || 'Equipo'}\n• Cómo: ${session.actionPlan?.how || 'Diálogo constructivo'}\n• Aspectos a cuidar: ${session.actionPlan?.careReminders || 'Foco en hechos objetivos'}\n\n📞 DATOS DE CONTACTO DIRECTO:\n• Correo electrónico: ${leaderEmail}\n• WhatsApp: ${leaderWhatsapp}\n\nRecomendación de intervención: Te sugerimos contactar al líder para apoyarlo a resolver posibles dudas, indagar si enfrentó algún obstáculo no previsto e invitarlo a retomar su proceso en la Etapa 6 de Lidacta.`,
-                realEmailSent: true,
-              },
-            });
-
-            newSystemAlerts.push({
-              id: `alert_inact_${session.id}_${Date.now()}`,
-              timestamp: nowIso,
-              leaderName: session.leaderName,
-              companyId: session.companyId,
-              companyName: session.companyName,
-              type: 'inactivity_day8',
-              typeName: 'Inactividad Día 8',
-              status: 'Correo Enviado',
-              caseSummary: `Inactividad de 8 días en Etapa 5 tras definir compromiso "${session.actionPlan?.what || session.title}". Último acceso registrado: ${lastActiveFormatted}.`,
-              emailRecipient: 'hola@lidacta.com',
-              currentStage: 5,
-              mentorshipId: session.id,
-              leaderEmail,
-              leaderPosition,
-              details: {
-                lastActiveFormatted,
-                pendingAction: session.actionPlan?.what,
-                plannedDate: session.actionPlan?.when,
-                teamMember: session.actionPlan?.withWhom,
-              },
-            });
-          } catch (e) {
-            console.error('Error dispatching stage 5 inactivity alert to admin:', e);
-          }
-        }
-
-        if (actionPlanUpdated) {
-          updatedSession.actionPlan = actionPlanUpdated;
-        }
-
-        return updatedSession;
+        return session;
       })
-    );
+      .filter((session) => !session.isTestSession && session.currentStage >= 5);
 
-    if (newNotifications.length > 0) {
-      setNotifications((prev) => [...newNotifications, ...prev]);
+    try {
+      const csrfToken = csrfTokenRef.current || readCsrfCookie();
+      const response = await fetch('/api/v2/stage5-followups', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
+        },
+        body: JSON.stringify({ action: 'run' }),
+      });
+
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data?.success) {
+        return {
+          processed: eligibleLocalSessions.length,
+          sent48h: 0,
+          sent5d: 0,
+          sentAdminAlert: 0,
+          failed: 1,
+        };
+      }
+
+      return {
+        processed: Number(data.processedTrackers ?? eligibleLocalSessions.length ?? 0),
+        sent48h: Number(data.sent48h ?? 0),
+        sent5d: Number(data.sent5d ?? 0),
+        sentAdminAlert: Number(data.sentAdminAlert ?? 0),
+        failed: Number(data.failed ?? 0),
+      };
+    } catch (error) {
+      console.error('Error ejecutando seguimiento Stage 5 en servidor:', error);
+      return {
+        processed: eligibleLocalSessions.length,
+        sent48h: 0,
+        sent5d: 0,
+        sentAdminAlert: 0,
+        failed: 1,
+      };
     }
-
-    if (newSystemAlerts.length > 0) {
-      setSystemAlerts((prev) => [...newSystemAlerts, ...prev]);
-    }
-
-    setMentorships(updatedMentorships);
-
-    return {
-      processed: processedCount,
-      sent48h: sent48hCount,
-      sent5d: sent5dCount,
-      sentAdminAlert: sentAdminAlertCount,
-    };
   };
 
   const triggerStage5FollowUpCheck = async () => {
@@ -4745,6 +4697,13 @@ El Equipo de Lidacta`;
       return;
     }
     const res = await checkAndProcessStage5FollowUps();
+    if ((res.failed || 0) > 0) {
+      showToast(
+        `Monitoreo de Etapa 5 ejecutado con incidencias: ${res.sent48h} de 48h, ${res.sent5d} de 5d, ${res.sentAdminAlert} alertas de Día 8 y ${res.failed} fallidos (pendientes de reintento).`,
+        'warning'
+      );
+      return;
+    }
     if (res.sentAdminAlert > 0 || res.sent48h > 0 || res.sent5d > 0) {
       showToast(
         `Monitoreo de Etapa 5 ejecutado: ${res.sent48h} de 48h, ${res.sent5d} de 5d y ${res.sentAdminAlert} alertas de inactividad a Tania Padierna.`,
@@ -4755,41 +4714,34 @@ El Equipo de Lidacta`;
     }
   };
 
-  // Verificación periódica automática: únicamente tras sesión V2 verificada de Administrador
-  useEffect(() => {
-    if (
-      !shouldAutoProcessStage5FollowUps({
-        isAuthenticated,
-        isCheckingSession,
-        sessionUser,
-      })
-    ) {
-      return;
-    }
-    const timer = setTimeout(() => {
-      checkAndProcessStage5FollowUps().catch(() => {});
-    }, 2000);
-    return () => clearTimeout(timer);
-  }, [isAuthenticated, isCheckingSession, sessionUser?.id, sessionUser?.role]);
-
   const markActionCompleted = () => {
     if (!activeMentorship || !activeMentorship.actionPlan) return;
+    const latestSession =
+      mentorshipsRef.current.find((m) => m.id === activeMentorship.id) || activeMentorship;
+    if (!latestSession.actionPlan) return;
     const now = new Date().toISOString();
-    setMentorships((prev) =>
+    const updatedCompletedPlan: MentorshipActionPlan = {
+      ...latestSession.actionPlan,
+      isCompleted: true,
+      completedAt: now,
+    };
+    commitMentorships((prev) =>
       prev.map((m) =>
-        m.id === activeMentorship.id
+        m.id === latestSession.id
           ? {
               ...m,
-              actionPlan: {
-                ...m.actionPlan!,
-                isCompleted: true,
-                completedAt: now,
-              },
+              actionPlan: updatedCompletedPlan,
               lastActiveAt: now,
             }
           : m
       )
     );
+    syncStage5TrackerSnapshot(latestSession, {
+      actionPlan: updatedCompletedPlan,
+      lastActiveAt: now,
+      actionPlanCompleted: true,
+      actionPlanCompletedAt: now,
+    });
   };
 
   const respondStage6ExecutionCheck = async (executed: boolean) => {
@@ -4857,6 +4809,20 @@ El Equipo de Lidacta`;
           : m
       )
     );
+
+    if (!targetSession.isTestSession) {
+      syncStage5TrackerSnapshot(targetSession, {
+        currentStage: Math.max(6, targetSession.currentStage) as StageNumber,
+        actionPlan: updatedActionPlan || targetSession.actionPlan,
+        lastActiveAt: now,
+        actionPlanCompleted: executed ? true : Boolean(targetSession.actionPlan?.isCompleted),
+        actionPlanCompletedAt: executed
+          ? updatedActionPlan?.completedAt || now
+          : null,
+        completedStage5At:
+          targetSession.stageHistory?.find((h) => h.stage === 6)?.enteredAt || now,
+      });
+    }
 
     const company = buildSafeMentorCompanyContext({
       companyId: targetSession.companyId,

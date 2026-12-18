@@ -65,6 +65,14 @@ import {
   DatabaseUnavailableError,
   withSupabaseTransaction,
 } from './supabaseClient.js';
+import {
+  processStage5Followups,
+  Stage5CronAuthError,
+  Stage5ValidationError,
+  syncStage5MentorshipTrackerTx,
+  verifyCronSecretAuthorization,
+  type Stage5EmailSenderClient,
+} from './stage5Followups.js';
 import type {
   DbPersonalConsentRecord,
   DbQueryExecutor,
@@ -285,7 +293,9 @@ function sendErrorResponse(res: HttpHandlerResponse, error: unknown): void {
     error instanceof InvitationEnvironmentError ||
     error instanceof RbacPolicyError ||
     error instanceof PasswordPolicyError ||
-    error instanceof DatabaseUnavailableError
+    error instanceof DatabaseUnavailableError ||
+    error instanceof Stage5CronAuthError ||
+    error instanceof Stage5ValidationError
   ) {
     const payload: Record<string, unknown> = {
       success: false,
@@ -1270,3 +1280,136 @@ export async function handleV2Consents(
     sendErrorResponse(res, error);
   }
 }
+
+export async function handleV2CronStage5Followups(
+  req: HttpHandlerRequest,
+  res: HttpHandlerResponse,
+  dbOverride?: DbQueryExecutor,
+  now: Date = new Date(),
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    resendClient?: Stage5EmailSenderClient;
+  }
+): Promise<void> {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    if (req.method !== 'GET') {
+      res.status(405).json({
+        success: false,
+        error: 'METHOD_NOT_ALLOWED',
+        message: 'El endpoint CRON únicamente acepta solicitudes GET.',
+      });
+      return;
+    }
+
+    const env = options?.env ?? process.env;
+    verifyCronSecretAuthorization(req.headers, env);
+
+    const summary = await processStage5Followups({
+      dbOverride,
+      resendClient: options?.resendClient,
+      env,
+      now,
+    });
+
+    res.status(200).json({
+      success: true,
+      ...summary,
+    });
+  } catch (error) {
+    sendErrorResponse(res, error);
+  }
+}
+
+export async function handleV2Stage5Followups(
+  req: HttpHandlerRequest,
+  res: HttpHandlerResponse,
+  dbOverride?: DbQueryExecutor,
+  now: Date = new Date(),
+  options?: {
+    env?: NodeJS.ProcessEnv;
+    resendClient?: Stage5EmailSenderClient;
+  }
+): Promise<void> {
+  applySafeCorsHeaders(req, res, 'POST,OPTIONS');
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+
+  try {
+    if (req.method !== 'POST') {
+      res.status(405).json({
+        success: false,
+        error: 'METHOD_NOT_ALLOWED',
+        message: 'Método no permitido. Utiliza POST.',
+      });
+      return;
+    }
+
+    verifyCsrfProtection(req);
+    const body = parseJsonBody(req.body);
+    const action =
+      (typeof body.action === 'string' && body.action.trim()) ||
+      getQueryParam(req, 'action') ||
+      'sync';
+
+    const env = options?.env ?? process.env;
+
+    if (action === 'sync') {
+      const result = await withSupabaseTransaction(
+        async (tx) => {
+          const { session } = await authenticateFromRequestTx(tx, req, now);
+          return syncStage5MentorshipTrackerTx(tx, {
+            actor: session.actor,
+            rawBody: body,
+            now,
+          });
+        },
+        dbOverride,
+        env
+      );
+
+      res.status(200).json({
+        success: true,
+        ...result,
+      });
+      return;
+    }
+
+    if (action === 'run') {
+      const actorSession = await withSupabaseTransaction(
+        async (tx) => {
+          const { session } = await authenticateFromRequestTx(tx, req, now);
+          requireRole(session.actor, ['admin']);
+          return session;
+        },
+        dbOverride,
+        env
+      );
+
+      const summary = await processStage5Followups({
+        dbOverride,
+        resendClient: options?.resendClient,
+        env,
+        now,
+      });
+
+      res.status(200).json({
+        success: true,
+        triggeredBy: actorSession.actor.userId,
+        ...summary,
+      });
+      return;
+    }
+
+    res.status(400).json({
+      success: false,
+      error: 'UNSUPPORTED_STAGE5_ACTION',
+      message: 'Acción no válida para stage5-followups (usa "sync" o "run").',
+    });
+  } catch (error) {
+    sendErrorResponse(res, error);
+  }
+}
+
