@@ -1,11 +1,12 @@
 import crypto from 'node:crypto';
 import { Resend } from 'resend';
 import { getHeaderValue, normalizeEmail } from './auth.js';
-import { ADMIN_OFFICIAL_EMAIL, sanitizeEmailTextField } from './emailSecurity.js';
 import { RbacPolicyError } from './rbac.js';
 import {
   buildStage5EmailContent,
   formatStage5LastActiveMx,
+  sanitizeEmailTextField,
+  STAGE5_ADMIN_OFFICIAL_EMAIL as ADMIN_OFFICIAL_EMAIL,
   type Stage5EmailEventType,
   type Stage5TemplateActionPlan,
 } from './stage5EmailTemplates.js';

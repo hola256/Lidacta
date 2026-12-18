@@ -1,4 +1,24 @@
-import { escapeHtml, sanitizeEmailTextField } from './emailSecurity.js';
+export const STAGE5_ADMIN_OFFICIAL_EMAIL = 'hola@lidacta.com';
+
+export function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function sanitizeEmailTextField(
+  value: unknown,
+  maxLength = 2000
+): string {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+    .trim()
+    .slice(0, maxLength);
+}
 
 export type Stage5EmailEventType =
   | 'stage5_48h'
