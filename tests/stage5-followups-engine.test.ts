@@ -14,7 +14,11 @@ import {
 import { ADMIN_OFFICIAL_EMAIL } from '../api/_db/emailSecurity.js';
 import {
   evaluateStage5DueEventTypes,
+  getAllowedStage5TestCompanyIds,
   processStage5Followups,
+  STAGE5_48H_MS,
+  STAGE5_5D_MS,
+  STAGE5_DAY8_MS,
   STAGE5_MAX_ATTEMPTS,
   STAGE5_SENDING_LEASE_MS,
   type Stage5EmailSenderClient,
@@ -313,6 +317,10 @@ class InMemoryStage5Db {
 
         if (cleanSql.includes('FROM stage5_mentorship_trackers t JOIN users u')) {
           const qaLeaderId = String(params[0]);
+          const allowedTestCompanyIds =
+            cleanSql.includes('c.id = ANY($2::text[])') && Array.isArray(params[1])
+              ? new Set(params[1].map((id) => String(id)))
+              : new Set<string>();
           const rows = Array.from(db.trackers.values())
             .filter((t) => {
               const u = db.users.get(t.leader_id);
@@ -329,7 +337,7 @@ class InMemoryStage5Db {
                 u.id !== qaLeaderId &&
                 !u.email.toLowerCase().endsWith('@prueba-lidacta.local') &&
                 c.status === 'active' &&
-                c.is_test_company === false
+                (!c.is_test_company || allowedTestCompanyIds.has(c.id))
               );
             })
             .sort(
@@ -1333,3 +1341,511 @@ test('Outbox idempotencia, concurrencia, lease expiry, fencing y tope de reinten
   assert.equal(adminState.statusCode, 200);
   assert.equal(adminState.body.exhaustedFailed, 1);
 });
+
+test('Allowlist STAGE5_ALLOWED_TEST_COMPANY_IDS: parseo seguro y bloqueo estricto cuando falta o está vacía', async () => {
+  assert.deepEqual(getAllowedStage5TestCompanyIds({}), []);
+  assert.deepEqual(
+    getAllowedStage5TestCompanyIds({ STAGE5_ALLOWED_TEST_COMPANY_IDS: '  , , ' }),
+    []
+  );
+  assert.deepEqual(
+    getAllowedStage5TestCompanyIds({
+      STAGE5_ALLOWED_TEST_COMPANY_IDS: ' comp_empresa1_qa , comp_otra , comp_empresa1_qa , ',
+    }),
+    ['comp_empresa1_qa', 'comp_otra']
+  );
+
+  const now = new Date('2026-12-20T12:00:00.000Z');
+  const { db, executor } = seedFixture(now);
+
+  db.companies.set('comp_empresa1_qa', {
+    id: 'comp_empresa1_qa',
+    name: 'Empresa1 QA',
+    status: 'active',
+    is_test_company: true,
+  });
+  db.users.set('user_rodrigo_villa', {
+    id: 'user_rodrigo_villa',
+    company_id: 'comp_empresa1_qa',
+    role: 'leader',
+    email: 'rodrigo.villa@empresa1.example',
+    name: 'Rodrigo Villa',
+    status: 'active',
+    account_classification: 'production',
+    position: 'Gerente',
+    area: 'Operaciones',
+    whatsapp: '+52 55 1111 2222',
+  });
+  const addSession = (token: string, userId: string, companyId: string) => {
+    db.sessions.set(`sess_${userId}`, {
+      id: `sess_${userId}`,
+      user_id: userId,
+      company_id: companyId,
+      token_hash: sha256Hex(token),
+      expires_at: new Date(now.getTime() + 60 * 60 * 1000).toISOString(),
+      absolute_expires_at: new Date(now.getTime() + 8 * 60 * 60 * 1000).toISOString(),
+      revoked_at: null,
+      last_seen_at: now.toISOString(),
+    });
+  };
+  addSession('tok_rodrigo', 'user_rodrigo_villa', 'comp_empresa1_qa');
+
+  // Sin variable o con variable vacía: empresa de prueba sigue bloqueada en sync y cron
+  for (const env of [{}, { STAGE5_ALLOWED_TEST_COMPANY_IDS: '  ,  ' }]) {
+    const { res, state } = createMockRes();
+    await handleV2Stage5Followups(
+      createSessionReq({
+        sessionToken: 'tok_rodrigo',
+        body: {
+          action: 'sync',
+          mentorshipId: 'ment_rodrigo_blocked',
+          leaderId: 'user_rodrigo_villa',
+          companyId: 'comp_empresa1_qa',
+          currentStage: 5,
+          stage5EnteredAt: '2026-12-17T10:00:00.000Z',
+          lastActiveAt: '2026-12-17T10:00:00.000Z',
+          actionPlan: { what: 'Plan prueba', when: 'Mañana' },
+        },
+      }),
+      res,
+      executor,
+      now,
+      { env }
+    );
+    assert.equal(state.statusCode, 200);
+    assert.equal(state.body.synced, false);
+    assert.equal(state.body.skippedQa, true);
+  }
+  assert.equal(db.trackers.size, 0);
+
+  // Aunque existiera un tracker en BD, sin allowlist el procesador tampoco selecciona ni envía correos
+  db.trackers.set('ment_rodrigo_direct', {
+    mentorship_id: 'ment_rodrigo_direct',
+    leader_id: 'user_rodrigo_villa',
+    company_id: 'comp_empresa1_qa',
+    current_stage: 5,
+    challenge_title: 'Caso Empresa1 QA',
+    action_plan: { what: 'Acción' },
+    stage5_entered_at: '2026-12-10T00:00:00.000Z',
+    last_active_at: '2026-12-10T00:00:00.000Z',
+    action_plan_completed: false,
+    action_plan_completed_at: null,
+    completed_stage5_at: null,
+    is_test_session: false,
+    created_at: now.toISOString(),
+    updated_at: now.toISOString(),
+  });
+
+  let sendCalls = 0;
+  const summaryWithoutEnv = await processStage5Followups({
+    dbOverride: executor,
+    env: {},
+    now,
+    resendClient: {
+      emails: {
+        async send() {
+          sendCalls++;
+          return { data: { id: 're_never' }, error: null };
+        },
+      },
+    },
+  });
+  assert.equal(summaryWithoutEnv.processedTrackers, 0);
+  assert.equal(sendCalls, 0);
+});
+
+test('Allowlist STAGE5_ALLOWED_TEST_COMPANY_IDS: habilita Empresa1 QA (Rodrigo y futuros líderes) conservando exclusiones QA y reglas 48h/5d/Día 8', async () => {
+  const now = new Date('2026-12-20T12:00:00.000Z');
+  const { db, executor } = seedFixture(now);
+  const stagingEnv: NodeJS.ProcessEnv = {
+    STAGE5_ALLOWED_TEST_COMPANY_IDS: '  comp_empresa1_qa , ',
+  };
+  const addSession = (token: string, userId: string, companyId: string) => {
+    db.sessions.set(`sess_${userId}`, {
+      id: `sess_${userId}`,
+      user_id: userId,
+      company_id: companyId,
+      token_hash: sha256Hex(token),
+      expires_at: new Date(now.getTime() + 60 * 60 * 1000).toISOString(),
+      absolute_expires_at: new Date(now.getTime() + 8 * 60 * 60 * 1000).toISOString(),
+      revoked_at: null,
+      last_seen_at: now.toISOString(),
+    });
+  };
+
+  db.companies.set('comp_empresa1_qa', {
+    id: 'comp_empresa1_qa',
+    name: 'Empresa1 QA',
+    status: 'active',
+    is_test_company: true,
+  });
+
+  // 1) Rodrigo Villa (líder elegible)
+  db.users.set('user_rodrigo_villa', {
+    id: 'user_rodrigo_villa',
+    company_id: 'comp_empresa1_qa',
+    role: 'leader',
+    email: 'rodrigo.villa@empresa1.example',
+    name: 'Rodrigo Villa',
+    status: 'active',
+    account_classification: 'production',
+    position: 'Gerente',
+    area: 'Operaciones',
+    whatsapp: '+52 55 1111 2222',
+  });
+  addSession('tok_rodrigo', 'user_rodrigo_villa', 'comp_empresa1_qa');
+
+  // 2) Futuro líder elegible incorporado a Empresa1 QA
+  db.users.set('user_futuro_empresa1', {
+    id: 'user_futuro_empresa1',
+    company_id: 'comp_empresa1_qa',
+    role: 'leader',
+    email: 'nuevo.lider@empresa1.example',
+    name: 'Sofía Nueva',
+    status: 'active',
+    account_classification: 'production',
+    position: 'Supervisora',
+    area: 'Calidad',
+    whatsapp: '+52 55 3333 4444',
+  });
+  addSession('tok_futuro', 'user_futuro_empresa1', 'comp_empresa1_qa');
+
+  // 3) Usuarios no elegibles dentro de Empresa1 QA (deben seguir bloqueados)
+  db.users.set('user_empresa1_qa_class', {
+    id: 'user_empresa1_qa_class',
+    company_id: 'comp_empresa1_qa',
+    role: 'leader',
+    email: 'qa.interno@empresa1.example',
+    name: 'Líder QA Clasificación',
+    status: 'active',
+    account_classification: 'qa',
+    position: 'QA',
+    area: 'QA',
+    whatsapp: null,
+  });
+  addSession('tok_empresa1_qa_class', 'user_empresa1_qa_class', 'comp_empresa1_qa');
+
+  db.users.set('user_empresa1_local_domain', {
+    id: 'user_empresa1_local_domain',
+    company_id: 'comp_empresa1_qa',
+    role: 'leader',
+    email: 'tecnico@prueba-lidacta.local',
+    name: 'Técnico Local',
+    status: 'active',
+    account_classification: 'production',
+    position: 'Líder',
+    area: 'QA',
+    whatsapp: null,
+  });
+  addSession('tok_empresa1_local_domain', 'user_empresa1_local_domain', 'comp_empresa1_qa');
+
+  db.users.set('user_empresa1_inactive', {
+    id: 'user_empresa1_inactive',
+    company_id: 'comp_empresa1_qa',
+    role: 'leader',
+    email: 'inactivo@empresa1.example',
+    name: 'Líder Inactivo',
+    status: 'inactive',
+    account_classification: 'production',
+    position: 'Líder',
+    area: 'Operaciones',
+    whatsapp: null,
+  });
+  addSession('tok_empresa1_inactive', 'user_empresa1_inactive', 'comp_empresa1_qa');
+
+  // 4) Líder de OTRA empresa de prueba NO incluida en la allowlist (comp_qa_test)
+  db.users.set('user_other_test_company', {
+    id: 'user_other_test_company',
+    company_id: 'comp_qa_test',
+    role: 'leader',
+    email: 'otro.test@otra.example',
+    name: 'Líder Otra Test',
+    status: 'active',
+    account_classification: 'production',
+    position: 'Líder',
+    area: 'Ventas',
+    whatsapp: null,
+  });
+  addSession('tok_other_test_company', 'user_other_test_company', 'comp_qa_test');
+
+  // Rodrigo Villa (solo 48h transcurridas desde stage5EnteredAt, sin llegar a 5d/Día 8)
+  const entered52hAgo = new Date(now.getTime() - (STAGE5_48H_MS + 4 * 60 * 60 * 1000)).toISOString();
+  const { res: rRes, state: rState } = createMockRes();
+  await handleV2Stage5Followups(
+    createSessionReq({
+      sessionToken: 'tok_rodrigo',
+      body: {
+        action: 'sync',
+        mentorshipId: 'ment_rodrigo_1',
+        leaderId: 'user_rodrigo_villa',
+        companyId: 'comp_empresa1_qa',
+        currentStage: 5,
+        challengeTitle: 'Delegación efectiva',
+        stage5EnteredAt: entered52hAgo,
+        lastActiveAt: entered52hAgo,
+        actionPlan: { what: 'Reunión 1:1', when: 'Lunes' },
+      },
+    }),
+    rRes,
+    executor,
+    now,
+    { env: stagingEnv }
+  );
+  assert.equal(rState.statusCode, 200);
+  assert.equal(rState.body.synced, true);
+  assert.ok(db.trackers.has('ment_rodrigo_1'));
+
+  // Futuro líder de Empresa1 QA (>= 8 días inactivo y sin concluir plan -> 48h, 5d y Día 8)
+  const entered9dAgo = new Date(now.getTime() - (STAGE5_DAY8_MS + 24 * 60 * 60 * 1000)).toISOString();
+  const { res: fRes, state: fState } = createMockRes();
+  await handleV2Stage5Followups(
+    createSessionReq({
+      sessionToken: 'tok_futuro',
+      body: {
+        action: 'sync',
+        mentorshipId: 'ment_futuro_1',
+        leaderId: 'user_futuro_empresa1',
+        companyId: 'comp_empresa1_qa',
+        currentStage: 5,
+        challengeTitle: 'Feedback oportuno',
+        stage5EnteredAt: entered9dAgo,
+        lastActiveAt: entered9dAgo,
+        actionPlan: { what: 'Sesión de feedback', when: 'Viernes' },
+        actionPlanCompleted: false,
+      },
+    }),
+    fRes,
+    executor,
+    now,
+    { env: stagingEnv }
+  );
+  assert.equal(fState.statusCode, 200);
+  assert.equal(fState.body.synced, true);
+  assert.ok(db.trackers.has('ment_futuro_1'));
+
+  // Todas las exclusiones QA deben seguir bloqueadas incluso con Empresa1 QA autorizada
+  const blockedSyncCases = [
+    {
+      token: 'tok_rodrigo',
+      body: {
+        action: 'sync',
+        mentorshipId: 'ment_rodrigo_test_flag',
+        leaderId: 'user_rodrigo_villa',
+        companyId: 'comp_empresa1_qa',
+        currentStage: 5,
+        isTestSession: true,
+      },
+    },
+    {
+      token: 'tok_rodrigo',
+      body: {
+        action: 'sync',
+        mentorshipId: 'ment_qa_rodrigo',
+        leaderId: 'user_rodrigo_villa',
+        companyId: 'comp_empresa1_qa',
+        currentStage: 5,
+      },
+    },
+    {
+      token: 'tok_admin',
+      body: {
+        action: 'sync',
+        mentorshipId: 'ment_qa_admin_user',
+        leaderId: 'user_qa_leader',
+        companyId: 'comp_qa_test',
+        currentStage: 5,
+      },
+    },
+    {
+      token: 'tok_empresa1_qa_class',
+      body: {
+        action: 'sync',
+        mentorshipId: 'ment_qa_class',
+        leaderId: 'user_empresa1_qa_class',
+        companyId: 'comp_empresa1_qa',
+        currentStage: 5,
+      },
+    },
+    {
+      token: 'tok_empresa1_local_domain',
+      body: {
+        action: 'sync',
+        mentorshipId: 'ment_local_domain',
+        leaderId: 'user_empresa1_local_domain',
+        companyId: 'comp_empresa1_qa',
+        currentStage: 5,
+      },
+    },
+    {
+      token: 'tok_admin',
+      body: {
+        action: 'sync',
+        mentorshipId: 'ment_inactive_user',
+        leaderId: 'user_empresa1_inactive',
+        companyId: 'comp_empresa1_qa',
+        currentStage: 5,
+      },
+    },
+    {
+      token: 'tok_other_test_company',
+      body: {
+        action: 'sync',
+        mentorshipId: 'ment_other_test_comp',
+        leaderId: 'user_other_test_company',
+        companyId: 'comp_qa_test',
+        currentStage: 5,
+      },
+    },
+  ];
+
+  for (const item of blockedSyncCases) {
+    const { res, state } = createMockRes();
+    await handleV2Stage5Followups(
+      createSessionReq({ sessionToken: item.token, body: item.body }),
+      res,
+      executor,
+      now,
+      { env: stagingEnv }
+    );
+    assert.equal(state.statusCode, 200, `Expected 200 for ${item.body.mentorshipId}`);
+    assert.equal(state.body.synced, false);
+    assert.equal(state.body.skippedQa, true);
+  }
+
+  // Registro directo en BD para verificar que el cron también excluye QA/inactivos/otra empresa de prueba
+  for (const blockedTracker of [
+    {
+      mentorship_id: 'ment_other_test_direct',
+      leader_id: 'user_other_test_company',
+      company_id: 'comp_qa_test',
+      is_test_session: false,
+    },
+    {
+      mentorship_id: 'ment_qa_empresa1_direct',
+      leader_id: 'user_rodrigo_villa',
+      company_id: 'comp_empresa1_qa',
+      is_test_session: false,
+    },
+    {
+      mentorship_id: 'ment_empresa1_is_test_direct',
+      leader_id: 'user_rodrigo_villa',
+      company_id: 'comp_empresa1_qa',
+      is_test_session: true,
+    },
+    {
+      mentorship_id: 'ment_empresa1_qa_class_direct',
+      leader_id: 'user_empresa1_qa_class',
+      company_id: 'comp_empresa1_qa',
+      is_test_session: false,
+    },
+    {
+      mentorship_id: 'ment_empresa1_local_domain_direct',
+      leader_id: 'user_empresa1_local_domain',
+      company_id: 'comp_empresa1_qa',
+      is_test_session: false,
+    },
+    {
+      mentorship_id: 'ment_empresa1_inactive_direct',
+      leader_id: 'user_empresa1_inactive',
+      company_id: 'comp_empresa1_qa',
+      is_test_session: false,
+    },
+  ]) {
+    db.trackers.set(blockedTracker.mentorship_id, {
+      mentorship_id: blockedTracker.mentorship_id,
+      leader_id: blockedTracker.leader_id,
+      company_id: blockedTracker.company_id,
+      current_stage: 5,
+      challenge_title: 'Caso excluido',
+      action_plan: { what: 'Bloqueado' },
+      stage5_entered_at: entered9dAgo,
+      last_active_at: entered9dAgo,
+      action_plan_completed: false,
+      action_plan_completed_at: null,
+      completed_stage5_at: null,
+      is_test_session: blockedTracker.is_test_session,
+      created_at: now.toISOString(),
+      updated_at: now.toISOString(),
+    });
+  }
+
+  // Verificación de umbrales exactos de 48h, 5d y Día 8
+  assert.deepEqual(
+    evaluateStage5DueEventTypes(
+      {
+        currentStage: 5,
+        stage5EnteredAt: new Date(now.getTime() - STAGE5_48H_MS).toISOString(),
+        lastActiveAt: new Date(now.getTime() - STAGE5_48H_MS).toISOString(),
+        actionPlanCompleted: false,
+        completedStage5At: null,
+        isTestSession: false,
+      },
+      now
+    ),
+    ['stage5_48h']
+  );
+  assert.deepEqual(
+    evaluateStage5DueEventTypes(
+      {
+        currentStage: 5,
+        stage5EnteredAt: new Date(now.getTime() - STAGE5_5D_MS).toISOString(),
+        lastActiveAt: new Date(now.getTime() - STAGE5_5D_MS).toISOString(),
+        actionPlanCompleted: false,
+        completedStage5At: null,
+        isTestSession: false,
+      },
+      now
+    ),
+    ['stage5_48h', 'stage5_5d']
+  );
+  assert.deepEqual(
+    evaluateStage5DueEventTypes(
+      {
+        currentStage: 5,
+        stage5EnteredAt: new Date(now.getTime() - STAGE5_DAY8_MS).toISOString(),
+        lastActiveAt: new Date(now.getTime() - STAGE5_DAY8_MS).toISOString(),
+        actionPlanCompleted: true,
+        completedStage5At: null,
+        isTestSession: false,
+      },
+      now
+    ),
+    ['stage5_48h', 'stage5_5d']
+  );
+
+  // Ejecutar cron con STAGE5_ALLOWED_TEST_COMPANY_IDS=comp_empresa1_qa
+  const sentEmails: Array<{ to: string[]; subject: string }> = [];
+  const cronSummary = await processStage5Followups({
+    dbOverride: executor,
+    env: stagingEnv,
+    now,
+    resendClient: {
+      emails: {
+        async send(payload) {
+          sentEmails.push({ to: payload.to, subject: payload.subject });
+          return { data: { id: `re_allow_${sentEmails.length}` }, error: null };
+        },
+      },
+    },
+  });
+
+  // Solo los 2 trackers de Empresa1 QA son procesados:
+  // - Rodrigo (52h): 48h (1 correo)
+  // - Sofía (9d): 48h + 5d + Día 8 admin (3 correos)
+  assert.equal(cronSummary.processedTrackers, 2);
+  assert.equal(cronSummary.eligibleEvents, 4);
+  assert.equal(cronSummary.sent48h, 2);
+  assert.equal(cronSummary.sent5d, 1);
+  assert.equal(cronSummary.sentAdminAlert, 1);
+  assert.equal(cronSummary.failed, 0);
+  assert.deepEqual(
+    sentEmails.map((e) => e.to[0]),
+    [
+      'nuevo.lider@empresa1.example',
+      'nuevo.lider@empresa1.example',
+      ADMIN_OFFICIAL_EMAIL,
+      'rodrigo.villa@empresa1.example',
+    ]
+  );
+});
+

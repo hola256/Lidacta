@@ -231,6 +231,23 @@ export function verifyCronSecretAuthorization(
   }
 }
 
+export function getAllowedStage5TestCompanyIds(
+  env: NodeJS.ProcessEnv = process.env
+): string[] {
+  const raw = env?.STAGE5_ALLOWED_TEST_COMPANY_IDS;
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return [];
+  }
+  const uniqueIds = new Set<string>();
+  for (const part of raw.split(',')) {
+    const trimmed = part.trim();
+    if (trimmed) {
+      uniqueIds.add(trimmed);
+    }
+  }
+  return Array.from(uniqueIds);
+}
+
 export function isQaStage5Payload(payload: Record<string, unknown>): boolean {
   if (payload.isTestSession === true || payload.isTestSession === 'true') {
     return true;
@@ -402,11 +419,15 @@ export async function syncStage5MentorshipTrackerTx(
   params: {
     actor: DbActorContext;
     rawBody: Record<string, unknown>;
+    env?: NodeJS.ProcessEnv;
     now?: Date;
   }
 ): Promise<{ synced: boolean; skippedQa?: boolean; tracker?: Stage5TrackerRecord }> {
   const { actor, rawBody } = params;
   const now = params.now ?? new Date();
+  const allowedTestCompanyIds = new Set(
+    getAllowedStage5TestCompanyIds(params.env)
+  );
 
   if (actor.role === 'hr') {
     throw new RbacPolicyError(
@@ -501,7 +522,7 @@ export async function syncStage5MentorshipTrackerTx(
     userRow.status !== 'active' ||
     userRow.company_status !== 'active' ||
     userRow.account_classification !== 'production' ||
-    userRow.is_test_company ||
+    (userRow.is_test_company && !allowedTestCompanyIds.has(userRow.company_id)) ||
     normalizeEmail(userRow.email).endsWith(QA_EMAIL_DOMAIN)
   ) {
     return { synced: false, skippedQa: true };
@@ -895,8 +916,17 @@ async function markStage5EventFailedTx(
 }
 
 async function listEligibleStage5TrackersTx(
-  tx: DbQueryExecutor
+  tx: DbQueryExecutor,
+  allowedTestCompanyIds: string[] = []
 ): Promise<CandidateJoinDbRow[]> {
+  const hasAllowedTestCompanies = allowedTestCompanyIds.length > 0;
+  const testCompanyClause = hasAllowedTestCompanies
+    ? 'AND (c.is_test_company = FALSE OR c.id = ANY($2::text[]))'
+    : 'AND c.is_test_company = FALSE';
+  const queryParams: unknown[] = hasAllowedTestCompanies
+    ? [QA_LEADER_ID, allowedTestCompanyIds]
+    : [QA_LEADER_ID];
+
   const res = await tx.query<CandidateJoinDbRow>(
     `SELECT t.*,
             u.email AS leader_email,
@@ -923,9 +953,9 @@ async function listEligibleStage5TrackersTx(
        AND u.id <> $1
        AND LOWER(u.email) NOT LIKE '%@prueba-lidacta.local'
        AND c.status = 'active'
-       AND c.is_test_company = FALSE
+       ${testCompanyClause}
      ORDER BY t.stage5_entered_at ASC`,
-    [QA_LEADER_ID]
+    queryParams
   );
   return res.rows;
 }
@@ -971,9 +1001,10 @@ export async function processStage5Followups(params?: {
 }): Promise<Stage5CronProcessSummary> {
   const env = params?.env ?? process.env;
   const now = params?.now ?? new Date();
+  const allowedTestCompanyIds = getAllowedStage5TestCompanyIds(env);
 
   const candidateRows = await withSupabaseTransaction(
-    (tx) => listEligibleStage5TrackersTx(tx),
+    (tx) => listEligibleStage5TrackersTx(tx, allowedTestCompanyIds),
     params?.dbOverride,
     env
   );
