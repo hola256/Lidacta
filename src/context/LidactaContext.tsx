@@ -40,6 +40,15 @@ import {
   scrubLegacyPasswordStorage,
   type AuthConcurrencyController,
 } from '../services/authService';
+import {
+  getMentorshipVersion,
+  mentorshipService,
+  resolveMentorshipHydrationPlan,
+  selectActiveMentorshipIdForSession,
+  type HydratedMentorshipSession,
+  type MentorshipServiceResult,
+  type UpdateMentorshipFields,
+} from '../services/mentorshipService';
 import { safeString, extractErrorMessage } from '../utils/safeError';
 import { isHumanResourcesRole } from '../utils/roleUtils';
 import {
@@ -1206,6 +1215,18 @@ export interface ExecuteTransactionalStageTransitionParams {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   csrfToken?: string | null;
+  persistTransition?: (
+    candidate: MentorshipSession,
+    meta: {
+      expectedVersion?: number;
+      messagesToAppend: MentorshipSession['messages'];
+      fields: UpdateMentorshipFields;
+    }
+  ) => Promise<{
+    success: boolean;
+    mentorship?: HydratedMentorshipSession;
+    message?: string;
+  }>;
 }
 
 function postMentorRespondRequest(params: {
@@ -1291,6 +1312,7 @@ export async function executeTransactionalStageTransition({
   fetchImpl = fetch,
   timeoutMs = 65000,
   csrfToken,
+  persistTransition,
 }: ExecuteTransactionalStageTransitionParams): Promise<boolean> {
   const initialSession = getSessionById(activeCaseId);
   if (!initialSession) return false;
@@ -1357,27 +1379,79 @@ export async function executeTransactionalStageTransition({
           }
         : null;
 
+      const nextHistory = computeNextStageHistory(
+        latestSession.stageHistory,
+        current,
+        6,
+        now,
+        isReopen
+      );
+      const candidateStage6Session: MentorshipSession = {
+        ...latestSession,
+        currentStage: 6 as StageNumber,
+        stageReadyToAdvance: null,
+        status: 'active',
+        stageHistory: nextHistory,
+        actionPlanExecutionStatus: nextStage6Status,
+        stage6ExecutionVerified: false,
+        messages: stage6VerificationIntroMsg
+          ? [...latestSession.messages, stage6VerificationIntroMsg]
+          : latestSession.messages,
+        lastActiveAt: now,
+      };
+
       let committedStage6Session: MentorshipSession | null = null;
-      commitMentorships((prev) =>
-        prev.map((m) => {
-          if (m.id !== activeCaseId) return m;
-          const updatedStage6Session: MentorshipSession = {
-            ...m,
+      if (persistTransition) {
+        const persisted = await persistTransition(candidateStage6Session, {
+          expectedVersion: getMentorshipVersion(latestSession),
+          messagesToAppend: stage6VerificationIntroMsg ? [stage6VerificationIntroMsg] : [],
+          fields: {
             currentStage: 6 as StageNumber,
             stageReadyToAdvance: null,
             status: 'active',
-            stageHistory: computeNextStageHistory(m.stageHistory, current, 6, now, isReopen),
+            stageHistory: nextHistory,
             actionPlanExecutionStatus: nextStage6Status,
             stage6ExecutionVerified: false,
-            messages: stage6VerificationIntroMsg
-              ? [...m.messages, stage6VerificationIntroMsg]
-              : m.messages,
             lastActiveAt: now,
-          };
-          committedStage6Session = updatedStage6Session;
-          return updatedStage6Session;
-        })
-      );
+          },
+        });
+        if (!persisted.success || !persisted.mentorship) {
+          showToast(
+            persisted.message ||
+              'No se pudo guardar la transición a Etapa 6 en el servidor. Intenta nuevamente.',
+            'error'
+          );
+          return false;
+        }
+        const serverStage6 = persisted.mentorship;
+        committedStage6Session = serverStage6;
+        commitMentorships((prev) =>
+          prev.some((m) => m.id === activeCaseId)
+            ? prev.map((m) => (m.id === activeCaseId ? serverStage6 : m))
+            : [serverStage6, ...prev]
+        );
+      } else {
+        commitMentorships((prev) =>
+          prev.map((m) => {
+            if (m.id !== activeCaseId) return m;
+            const updatedStage6Session: MentorshipSession = {
+              ...m,
+              currentStage: 6 as StageNumber,
+              stageReadyToAdvance: null,
+              status: 'active',
+              stageHistory: computeNextStageHistory(m.stageHistory, current, 6, now, isReopen),
+              actionPlanExecutionStatus: nextStage6Status,
+              stage6ExecutionVerified: false,
+              messages: stage6VerificationIntroMsg
+                ? [...m.messages, stage6VerificationIntroMsg]
+                : m.messages,
+              lastActiveAt: now,
+            };
+            committedStage6Session = updatedStage6Session;
+            return updatedStage6Session;
+          })
+        );
+      }
 
       const resolvedStage6Session =
         committedStage6Session as MentorshipSession | null;
@@ -1501,99 +1575,155 @@ export async function executeTransactionalStageTransition({
     let committedSession: MentorshipSession | undefined;
     let alreadyCompletedBeforeCommit = false;
 
-    // Confirmación transaccional basada estrictamente en el estado vivo (prev), nunca en snapshot obsoleto
-    commitMentorships((prev) =>
-      prev.map((m) => {
-        if (m.id !== activeCaseId) return m;
-
-        // Protección atómica ante doble cierre concurrente o estado vivo ya concluido
-        if (isCompletion && m.status === 'completed') {
-          alreadyCompletedBeforeCommit = true;
-          return m;
-        }
-
-        let updatedSkillEntries: LeadershipSkillEntry[] = m.skillEntries || [];
-        if (!isReopen) {
-          if (nextStage === 2) {
-            updatedSkillEntries = reconcileStage2SkillEntries(
-              m.skillEntries || [],
-              Array.isArray(coachReply.skillEntries) ? coachReply.skillEntries : [],
-              {
-                caseTitle: m.title,
-                initialChallenge: m.initialChallenge,
-                history: m.messages,
-                legacyIdentifiedSkills: m.identifiedSkills,
-              }
-            );
-          } else if (nextStage === 3 || nextStage === 4) {
-            updatedSkillEntries = reconcileStage34SkillEntries(
-              m.skillEntries || [],
-              coachReply,
-              nextStage,
-              {
-                caseTitle: m.title,
-                initialChallenge: m.initialChallenge,
-                history: m.messages,
-                leaderAlternatives: m.leaderAlternatives,
-                chosenAlternative: m.chosenAlternative,
-                legacyIdentifiedSkills: m.identifiedSkills,
-              }
-            );
-          } else if (
-            (!m.skillEntries || m.skillEntries.length === 0) &&
-            Array.isArray(m.identifiedSkills) &&
-            m.identifiedSkills.length > 0 &&
-            Array.isArray(coachReply.skillEntries) &&
-            coachReply.skillEntries.length > 0
-          ) {
-            updatedSkillEntries = coachReply.skillEntries;
-          }
+    const computeTransitionedSession = (m: MentorshipSession): MentorshipSession => {
+      let updatedSkillEntries: LeadershipSkillEntry[] = m.skillEntries || [];
+      if (!isReopen) {
+        if (nextStage === 2) {
+          updatedSkillEntries = reconcileStage2SkillEntries(
+            m.skillEntries || [],
+            Array.isArray(coachReply.skillEntries) ? coachReply.skillEntries : [],
+            {
+              caseTitle: m.title,
+              initialChallenge: m.initialChallenge,
+              history: m.messages,
+              legacyIdentifiedSkills: m.identifiedSkills,
+            }
+          );
+        } else if (nextStage === 3 || nextStage === 4) {
+          updatedSkillEntries = reconcileStage34SkillEntries(
+            m.skillEntries || [],
+            coachReply,
+            nextStage,
+            {
+              caseTitle: m.title,
+              initialChallenge: m.initialChallenge,
+              history: m.messages,
+              leaderAlternatives: m.leaderAlternatives,
+              chosenAlternative: m.chosenAlternative,
+              legacyIdentifiedSkills: m.identifiedSkills,
+            }
+          );
         } else if (
           (!m.skillEntries || m.skillEntries.length === 0) &&
+          Array.isArray(m.identifiedSkills) &&
+          m.identifiedSkills.length > 0 &&
           Array.isArray(coachReply.skillEntries) &&
           coachReply.skillEntries.length > 0
         ) {
           updatedSkillEntries = coachReply.skillEntries;
         }
+      } else if (
+        (!m.skillEntries || m.skillEntries.length === 0) &&
+        Array.isArray(coachReply.skillEntries) &&
+        coachReply.skillEntries.length > 0
+      ) {
+        updatedSkillEntries = coachReply.skillEntries;
+      }
 
-        const activeSkillNames =
-          updatedSkillEntries.length > 0 ? getActiveSkillNames(updatedSkillEntries) : [];
-        const updatedIdentifiedSkills =
-          updatedSkillEntries.length > 0
-            ? activeSkillNames
-            : !isReopen &&
-              [3, 4].includes(nextStage) &&
-              Array.isArray(coachReply.identifiedSkills)
-            ? normalizeExistingSessionSkills(coachReply.identifiedSkills)
-            : m.identifiedSkills || [];
+      const activeSkillNames =
+        updatedSkillEntries.length > 0 ? getActiveSkillNames(updatedSkillEntries) : [];
+      const updatedIdentifiedSkills =
+        updatedSkillEntries.length > 0
+          ? activeSkillNames
+          : !isReopen &&
+            [3, 4].includes(nextStage) &&
+            Array.isArray(coachReply.identifiedSkills)
+          ? normalizeExistingSessionSkills(coachReply.identifiedSkills)
+          : m.identifiedSkills || [];
 
-        const updatedSession: MentorshipSession = {
-          ...m,
-          currentStage: nextStage,
+      return {
+        ...m,
+        currentStage: nextStage,
+        stageReadyToAdvance: null,
+        status: newStatus,
+        stageHistory: computeNextStageHistory(m.stageHistory, current, nextStage, commitNow, isReopen),
+        completedAt: isCompletion ? m.completedAt || commitNow : m.completedAt,
+        stage5EnteredAt: isEnteringStage5 ? m.stage5EnteredAt || commitNow : m.stage5EnteredAt,
+        actionPlanExecutionStatus: isEnteringStage6
+          ? nextStage6Status
+          : m.actionPlanExecutionStatus,
+        stage6ExecutionVerified: isEnteringStage6
+          ? nextStage6Status === 'executed' || nextStage6Status === 'not_executed'
+          : m.stage6ExecutionVerified,
+        messages: [...m.messages, introMsg],
+        skillEntries: updatedSkillEntries,
+        identifiedSkills: updatedIdentifiedSkills,
+        finalFeedbackReport: isCompletion
+          ? generatedReport
+          : m.finalFeedbackReport,
+        lastActiveAt: commitNow,
+      };
+    };
+
+    if (persistTransition) {
+      const liveSession = getSessionById(activeCaseId);
+      if (!liveSession) return false;
+      if (isCompletion && liveSession.status === 'completed') {
+        return false;
+      }
+      const candidate = computeTransitionedSession(liveSession);
+      const persisted = await persistTransition(candidate, {
+        expectedVersion: getMentorshipVersion(liveSession),
+        messagesToAppend: [introMsg],
+        fields: {
+          currentStage: candidate.currentStage,
           stageReadyToAdvance: null,
-          status: newStatus,
-          stageHistory: computeNextStageHistory(m.stageHistory, current, nextStage, commitNow, isReopen),
-          completedAt: isCompletion ? m.completedAt || commitNow : m.completedAt,
-          stage5EnteredAt: isEnteringStage5 ? m.stage5EnteredAt || commitNow : m.stage5EnteredAt,
-          actionPlanExecutionStatus: isEnteringStage6
-            ? nextStage6Status
-            : m.actionPlanExecutionStatus,
-          stage6ExecutionVerified: isEnteringStage6
-            ? nextStage6Status === 'executed' || nextStage6Status === 'not_executed'
-            : m.stage6ExecutionVerified,
-          messages: [...m.messages, introMsg],
-          skillEntries: updatedSkillEntries,
-          identifiedSkills: updatedIdentifiedSkills,
-          finalFeedbackReport: isCompletion
-            ? generatedReport
-            : m.finalFeedbackReport,
-          lastActiveAt: commitNow,
-        };
+          status: candidate.status,
+          stageHistory: candidate.stageHistory,
+          skillEntries: candidate.skillEntries,
+          identifiedSkills: candidate.identifiedSkills,
+          ...(candidate.completedAt ? { completedAt: candidate.completedAt } : {}),
+          ...(candidate.stage5EnteredAt ? { stage5EnteredAt: candidate.stage5EnteredAt } : {}),
+          ...(isEnteringStage6
+            ? {
+                actionPlanExecutionStatus: candidate.actionPlanExecutionStatus ?? null,
+                stage6ExecutionVerified: Boolean(candidate.stage6ExecutionVerified),
+              }
+            : {}),
+          ...(isCompletion && candidate.finalFeedbackReport
+            ? { finalFeedbackReport: candidate.finalFeedbackReport }
+            : {}),
+          lastActiveAt: candidate.lastActiveAt,
+        },
+      });
+      if (!persisted.success || !persisted.mentorship) {
+        showToast(
+          persisted.message ||
+            'No se pudo guardar la transición de etapa en el servidor. Intenta nuevamente.',
+          'error'
+        );
+        return false;
+      }
+      const serverSession = persisted.mentorship;
+      commitMentorships((prev) =>
+        prev.map((m) => {
+          if (m.id !== activeCaseId) return m;
+          if (isCompletion && m.status === 'completed') {
+            alreadyCompletedBeforeCommit = true;
+            return m;
+          }
+          committedSession = serverSession;
+          return serverSession;
+        })
+      );
+    } else {
+      // Confirmación transaccional basada estrictamente en el estado vivo (prev), nunca en snapshot obsoleto
+      commitMentorships((prev) =>
+        prev.map((m) => {
+          if (m.id !== activeCaseId) return m;
 
-        committedSession = updatedSession;
-        return updatedSession;
-      })
-    );
+          // Protección atómica ante doble cierre concurrente o estado vivo ya concluido
+          if (isCompletion && m.status === 'completed') {
+            alreadyCompletedBeforeCommit = true;
+            return m;
+          }
+
+          const updatedSession = computeTransitionedSession(m);
+          committedSession = updatedSession;
+          return updatedSession;
+        })
+      );
+    }
 
     if (alreadyCompletedBeforeCommit || !committedSession) {
       return false;
@@ -1742,6 +1872,12 @@ interface LidactaContextType {
   companies: CompanyContext[];
   mentorships: MentorshipSession[];
   activeMentorship: MentorshipSession | null;
+  isLoadingMentorships: boolean;
+  mentorshipsError: string | null;
+  mentorshipsSource: 'local' | 'server' | 'error' | 'forbidden' | 'idle';
+  refreshMentorships: (options?: {
+    companyId?: string;
+  }) => Promise<MentorshipServiceResult<{ mentorships: HydratedMentorshipSession[] }>>;
   notifications: NotificationItem[];
   unreadNotificationsCount: number;
   systemAlerts: SystemAlertItem[];
@@ -1861,7 +1997,7 @@ interface LidactaContextType {
   sendMessageInActiveSession: (text: string, isPractice?: boolean) => Promise<void>;
   advanceStage: (targetStage?: StageNumber) => Promise<boolean>;
   setStageReadyToAdvance: (stage: StageNumber | null) => void;
-  updateActionPlan: (plan: MentorshipSession['actionPlan']) => boolean;
+  updateActionPlan: (plan: MentorshipSession['actionPlan']) => Promise<boolean>;
   markActionCompleted: () => void;
   respondStage6ExecutionCheck: (executed: boolean) => Promise<void>;
   saveLearnings: (learnings: NonNullable<MentorshipSession['learnings']>) => void;
@@ -2575,6 +2711,15 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
   });
 
   const mentorshipsRef = useRef<MentorshipSession[]>(mentorships);
+  const [isLoadingMentorships, setIsLoadingMentorships] = useState<boolean>(false);
+  const [mentorshipsError, setMentorshipsError] = useState<string | null>(null);
+  const [mentorshipsSource, setMentorshipsSource] = useState<
+    'local' | 'server' | 'error' | 'forbidden' | 'idle'
+  >('local');
+  const mentorshipsSourceRef = useRef<'local' | 'server' | 'error' | 'forbidden' | 'idle'>('local');
+  mentorshipsSourceRef.current = mentorshipsSource;
+  const mentorshipsFetchIdRef = useRef<number>(0);
+  const mentorshipsAbortRef = useRef<AbortController | null>(null);
   const activeCaseOperationsRef = useRef<Map<string, CaseOperationKind>>(new Map());
   const [advancingCaseIds, setAdvancingCaseIds] = useState<Record<string, boolean>>({});
   const [sendingCaseIds, setSendingCaseIds] = useState<Record<string, boolean>>({});
@@ -2797,6 +2942,241 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [activeMentorshipId, setActiveMentorshipIdState] = useState<string | null>(() => {
     return 'ment_roberto_2';
   });
+  const activeMentorshipIdRef = useRef<string | null>(activeMentorshipId);
+  activeMentorshipIdRef.current = activeMentorshipId;
+  const inFlightMentorshipMutationsRef = useRef<Set<string>>(new Set());
+
+  const assertAuthenticatedMentorshipWriter = (): {
+    allowed: boolean;
+    user: UserProfile | null;
+    csrfToken: string | null;
+    message?: string;
+  } => {
+    const user = sessionUserRef.current;
+    if (!isAuthenticatedRef.current || isCheckingSessionRef.current || !user?.id) {
+      return {
+        allowed: false,
+        user: null,
+        csrfToken: null,
+        message: 'Debes iniciar sesión para guardar cambios en la mentoría.',
+      };
+    }
+    if (user.role === 'hr') {
+      return {
+        allowed: false,
+        user,
+        csrfToken: null,
+        message: 'El rol de Recursos Humanos no tiene permiso para modificar mentorías.',
+      };
+    }
+    return {
+      allowed: true,
+      user,
+      csrfToken: csrfTokenRef.current || readCsrfCookie(),
+    };
+  };
+
+  const applyServerMentorshipToState = (
+    saved: HydratedMentorshipSession,
+    options?: { makeActive?: boolean }
+  ) => {
+    mentorshipsSourceRef.current = 'server';
+    setMentorshipsSource('server');
+    setMentorshipsError(null);
+    commitMentorships((prev) =>
+      prev.some((m) => m.id === saved.id)
+        ? prev.map((m) => (m.id === saved.id ? saved : m))
+        : [saved, ...prev]
+    );
+    if (options?.makeActive) {
+      activeMentorshipIdRef.current = saved.id;
+      setActiveMentorshipIdState(saved.id);
+    }
+  };
+
+  const applyServerMessagesToState = (
+    mentorshipId: string,
+    version: number,
+    allMessages: MentorshipSession['messages'],
+    lastActiveAt?: string
+  ) => {
+    mentorshipsSourceRef.current = 'server';
+    setMentorshipsSource('server');
+    setMentorshipsError(null);
+    commitMentorships((prev) =>
+      prev.map((m) =>
+        m.id === mentorshipId
+          ? {
+              ...m,
+              messages: allMessages,
+              version,
+              ...(lastActiveAt ? { lastActiveAt } : {}),
+            }
+          : m
+      )
+    );
+  };
+
+  const clearInMemoryMentorshipsState = (
+    nextSource: 'idle' | 'error' | 'forbidden' = 'idle'
+  ) => {
+    if (mentorshipsAbortRef.current) {
+      mentorshipsAbortRef.current.abort();
+      mentorshipsAbortRef.current = null;
+    }
+    mentorshipsFetchIdRef.current += 1;
+    mentorshipsSourceRef.current = nextSource;
+    setMentorshipsSource(nextSource);
+    mentorshipsRef.current = [];
+    setMentorships([]);
+    activeMentorshipIdRef.current = null;
+    setActiveMentorshipIdState(null);
+    setMentorshipsError(null);
+    setIsLoadingMentorships(false);
+  };
+
+  const refreshMentorships = async (options?: {
+    companyId?: string;
+  }): Promise<MentorshipServiceResult<{ mentorships: HydratedMentorshipSession[] }>> => {
+    const user = sessionUserRef.current;
+    if (!isAuthenticatedRef.current || isCheckingSessionRef.current || !user?.id) {
+      return {
+        success: false,
+        statusCode: 401,
+        error: 'UNAUTHENTICATED',
+        message: 'No hay una sesión autenticada para consultar mentorías.',
+      };
+    }
+
+    const plan = resolveMentorshipHydrationPlan(user, options?.companyId);
+    if (!plan.shouldFetch || !plan.query) {
+      if (plan.reason === 'hr_blocked') {
+        clearInMemoryMentorshipsState('forbidden');
+        return {
+          success: false,
+          statusCode: 403,
+          error: 'FORBIDDEN',
+          message: 'El rol de Recursos Humanos no tiene acceso a las mentorías privadas.',
+        };
+      }
+      const message = 'Se requiere una empresa autorizada para consultar las mentorías.';
+      if (mentorshipsSourceRef.current !== 'server') {
+        mentorshipsRef.current = [];
+        setMentorships([]);
+        activeMentorshipIdRef.current = null;
+        setActiveMentorshipIdState(null);
+      }
+      mentorshipsSourceRef.current = 'error';
+      setMentorshipsSource('error');
+      setMentorshipsError(message);
+      setIsLoadingMentorships(false);
+      return {
+        success: false,
+        statusCode: 400,
+        error: 'COMPANY_ID_REQUIRED',
+        message,
+      };
+    }
+
+    if (mentorshipsAbortRef.current) {
+      mentorshipsAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    mentorshipsAbortRef.current = controller;
+
+    const requestId = ++mentorshipsFetchIdRef.current;
+    const activeUserId = user.id;
+    const activeCompanyId = user.companyId;
+    const activeRole = user.role;
+
+    setIsLoadingMentorships(true);
+    setMentorshipsError(null);
+
+    try {
+      const res = await mentorshipService.listMentorships({
+        ...plan.query,
+        signal: controller.signal,
+      });
+
+      const currentAuthUser = sessionUserRef.current;
+      const isStale =
+        res.cancelled ||
+        !isMountedRef.current ||
+        requestId !== mentorshipsFetchIdRef.current ||
+        !isAuthenticatedRef.current ||
+        !currentAuthUser ||
+        currentAuthUser.id !== activeUserId ||
+        currentAuthUser.companyId !== activeCompanyId ||
+        currentAuthUser.role !== activeRole;
+
+      if (isStale) {
+        return {
+          success: false,
+          statusCode: 0,
+          cancelled: true,
+          error: 'ABORTED',
+          message: 'La consulta de mentorías fue descartada por cambio de sesión o cancelación.',
+        };
+      }
+
+      if (res.success && res.data) {
+        const hydrated = res.data.mentorships;
+        mentorshipsSourceRef.current = 'server';
+        setMentorshipsSource('server');
+        setMentorshipsError(null);
+        mentorshipsRef.current = hydrated;
+        setMentorships(hydrated);
+
+        const nextActiveId = selectActiveMentorshipIdForSession(
+          hydrated,
+          currentAuthUser,
+          activeMentorshipIdRef.current
+        );
+        activeMentorshipIdRef.current = nextActiveId;
+        setActiveMentorshipIdState(nextActiveId);
+
+        return {
+          success: true,
+          statusCode: res.statusCode,
+          data: { mentorships: hydrated },
+        };
+      }
+
+      const errorMessage =
+        res.message || 'No se pudieron recuperar las mentorías desde el servidor.';
+      if (res.statusCode === 403) {
+        clearInMemoryMentorshipsState('forbidden');
+        setMentorshipsError(errorMessage);
+      } else if (res.statusCode === 401) {
+        clearInMemoryMentorshipsState('error');
+        setMentorshipsError(errorMessage);
+      } else {
+        if (mentorshipsSourceRef.current !== 'server') {
+          mentorshipsRef.current = [];
+          setMentorships([]);
+          activeMentorshipIdRef.current = null;
+          setActiveMentorshipIdState(null);
+        }
+        mentorshipsSourceRef.current = 'error';
+        setMentorshipsSource('error');
+        setMentorshipsError(errorMessage);
+      }
+
+      return {
+        success: false,
+        statusCode: res.statusCode,
+        error: res.error,
+        message: errorMessage,
+      };
+    } finally {
+      if (mentorshipsAbortRef.current === controller) {
+        mentorshipsAbortRef.current = null;
+      }
+      if (requestId === mentorshipsFetchIdRef.current && isMountedRef.current) {
+        setIsLoadingMentorships(false);
+      }
+    }
+  };
 
   const [isSendingGlobal, setIsSendingMessage] = useState(false);
   const [isEmailDrawerOpen, setIsEmailDrawerOpen] = useState(false);
@@ -2871,15 +3251,23 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
           );
 
           const previousSessionUser = sessionUserRef.current;
-          if (
+          const isUserSwitch = Boolean(
             previousSessionUser &&
-            (previousSessionUser.id !== normalizedUser.id ||
-              previousSessionUser.companyId !== normalizedUser.companyId)
-          ) {
+              (previousSessionUser.id !== normalizedUser.id ||
+                previousSessionUser.companyId !== normalizedUser.companyId)
+          );
+          if (isUserSwitch) {
             setNotifications([]);
             try {
               localStorage.removeItem(`${STORAGE_KEY_PREFIX}notifications`);
             } catch {}
+          }
+          if (
+            isUserSwitch ||
+            source === 'login' ||
+            mentorshipsSourceRef.current === 'local'
+          ) {
+            clearInMemoryMentorshipsState('idle');
           }
 
           scrubLegacyPasswordStorage();
@@ -2910,21 +3298,6 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
               sessionStorage.removeItem(`${STORAGE_KEY_PREFIX}impersonated_user`);
             } catch {}
           }
-
-          if (normalizedUser.role === 'leader') {
-            const leaderMentorship =
-              mentorshipsRef.current.find(
-                (m) => m.leaderId === normalizedUser.id && !m.isTestSession && m.status !== 'completed'
-              ) ||
-              mentorshipsRef.current.find(
-                (m) => m.leaderId === normalizedUser.id && !m.isTestSession
-              );
-            if (source === 'login') {
-              setActiveMentorshipIdState(leaderMentorship ? leaderMentorship.id : null);
-            } else if (leaderMentorship) {
-              setActiveMentorshipIdState(leaderMentorship.id);
-            }
-          }
         },
         onUnauthenticated: () => {
           if (!isMountedRef.current) return;
@@ -2938,6 +3311,7 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
           setNotifications([]);
           setCompanySeatUsage({});
           setInvitationsByCompany({});
+          clearInMemoryMentorshipsState('idle');
           setIsAuthenticated(false);
           setIsCheckingSession(false);
           clearClientSessionStorage();
@@ -2969,6 +3343,25 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
   }, []);
 
+  useEffect(() => {
+    if (!isAuthenticated || isCheckingSession || !sessionUser?.id) {
+      return;
+    }
+    void refreshMentorships();
+    return () => {
+      if (mentorshipsAbortRef.current) {
+        mentorshipsAbortRef.current.abort();
+        mentorshipsAbortRef.current = null;
+      }
+    };
+  }, [
+    isAuthenticated,
+    isCheckingSession,
+    sessionUser?.id,
+    sessionUser?.companyId,
+    sessionUser?.role,
+  ]);
+
   // Users are not saved to localStorage to prevent device isolation and state desynchronization
 
   useEffect(() => {
@@ -2984,8 +3377,10 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   useEffect(() => {
     mentorshipsRef.current = mentorships;
-    localStorage.setItem(`${STORAGE_KEY_PREFIX}mentorships`, JSON.stringify(mentorships));
-  }, [mentorships]);
+    if (isAuthenticated && sessionUser?.id && mentorshipsSourceRef.current === 'local') {
+      localStorage.setItem(`${STORAGE_KEY_PREFIX}mentorships`, JSON.stringify(mentorships));
+    }
+  }, [mentorships, isAuthenticated, sessionUser?.id]);
 
   useEffect(() => {
     try {
@@ -3020,7 +3415,12 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const activeMentorship =
     currentUser.id === QA_TEST_LEADER_ID
       ? mentorships.find((m) => m.id === activeMentorshipId && m.isTestSession) ||
-        mentorships.find((m) => m.leaderId === QA_TEST_LEADER_ID && m.isTestSession) ||
+        mentorships.find(
+          (m) =>
+            m.isTestSession &&
+            (m.leaderId === QA_TEST_LEADER_ID ||
+              (sessionUser?.role === 'admin' && m.leaderId === sessionUser.id))
+        ) ||
         null
       : mentorships.find((m) => m.id === activeMentorshipId && !m.isTestSession) ||
         mentorships.find((m) => m.leaderId === currentUser.id && !m.isTestSession && m.status !== 'completed') ||
@@ -3105,9 +3505,44 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     const newSession = buildTestSessionForStage(stage, stage6Scenario, QA_TEST_LEADER_PROFILE);
+    const authGuard = assertAuthenticatedMentorshipWriter();
+    if (!authGuard.allowed || authGuard.user?.role !== 'admin') {
+      showToast('Acceso denegado: solo el administrador QA autorizado puede crear sesiones de prueba.', 'error');
+      return null;
+    }
+
+    const createRes = await mentorshipService.createMentorship({
+      id: newSession.id,
+      title: newSession.title,
+      initialChallenge: newSession.initialChallenge,
+      theme: newSession.theme,
+      priority: newSession.priority,
+      currentStage: newSession.currentStage,
+      stageReadyToAdvance: newSession.stageReadyToAdvance ?? null,
+      status: newSession.status,
+      startedAt: newSession.startedAt,
+      lastActiveAt: newSession.lastActiveAt,
+      completedAt: newSession.completedAt,
+      stageHistory: newSession.stageHistory,
+      messages: newSession.messages,
+      isTestSession: true,
+      testScenarioLabel: newSession.testScenarioLabel || `Etapa ${stage} (QA)`,
+      csrfToken: authGuard.csrfToken,
+    });
+
+    if (!createRes.success || !createRes.data?.mentorship) {
+      const errorMsg =
+        createRes.message || 'No se pudo crear la sesión QA en PostgreSQL.';
+      setMentorshipsError(errorMsg);
+      showToast(errorMsg, 'error');
+      return null;
+    }
+
+    let persistedSession: HydratedMentorshipSession = createRes.data.mentorship;
+
     const company = buildSafeMentorCompanyContext({
-      companyId: QA_TEST_LEADER_PROFILE.companyId,
-      companyName: QA_TEST_LEADER_PROFILE.companyName,
+      companyId: persistedSession.companyId,
+      companyName: persistedSession.companyName,
       companies,
     });
 
@@ -3119,8 +3554,7 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
       );
     } catch {}
 
-    setMentorships((prev) => [newSession, ...prev]);
-    setActiveMentorshipIdState(newSession.id);
+    applyServerMentorshipToState(persistedSession, { makeActive: true });
 
     // En Etapa 6 "Ejecución pendiente", la sesión espera el clic del tester en Sí / No
     if (stage === 6 && stage6Scenario === 'pending_verification') {
@@ -3128,15 +3562,15 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
         `Sesión QA lista en Etapa 6 (Ejecución pendiente). Responde Sí o No para probar el flujo real.`,
         'info'
       );
-      return newSession;
+      return persistedSession;
     }
 
     const conversationHistory =
       stage === 1
         ? []
         : stage === 6
-        ? newSession.messages.slice(0, -1)
-        : newSession.messages;
+        ? persistedSession.messages.slice(0, -1)
+        : persistedSession.messages;
 
     const userMessage =
       stage === 1
@@ -3235,175 +3669,198 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
           };
         }
 
-        let updatedSessionSnapshot: MentorshipSession = newSession;
-        setMentorships((prev) =>
-          prev.map((m) => {
-            if (m.id !== newSession.id) return m;
-            let updatedSkillEntries: LeadershipSkillEntry[] = m.skillEntries || [];
-            if (stage === 2) {
-              updatedSkillEntries = reconcileStage2SkillEntries(
-                m.skillEntries || [],
-                Array.isArray(coachReply.skillEntries) ? coachReply.skillEntries : [],
-                {
-                  caseTitle: m.title,
-                  initialChallenge: m.initialChallenge,
-                  history: m.messages,
-                  legacyIdentifiedSkills: m.identifiedSkills,
-                }
-              );
-            } else if (stage === 3 || stage === 4) {
-              updatedSkillEntries = reconcileStage34SkillEntries(
-                m.skillEntries || [],
-                coachReply,
-                stage,
-                {
-                  caseTitle: m.title,
-                  initialChallenge: m.initialChallenge,
-                  history: m.messages,
-                  leaderAlternatives: m.leaderAlternatives,
-                  chosenAlternative: m.chosenAlternative,
-                  legacyIdentifiedSkills: m.identifiedSkills,
-                }
-              );
+        const m = persistedSession;
+        let updatedSkillEntries: LeadershipSkillEntry[] = m.skillEntries || [];
+        if (stage === 2) {
+          updatedSkillEntries = reconcileStage2SkillEntries(
+            m.skillEntries || [],
+            Array.isArray(coachReply.skillEntries) ? coachReply.skillEntries : [],
+            {
+              caseTitle: m.title,
+              initialChallenge: m.initialChallenge,
+              history: m.messages,
+              legacyIdentifiedSkills: m.identifiedSkills,
             }
-            const activeNames =
-              updatedSkillEntries.length > 0 ? getActiveSkillNames(updatedSkillEntries) : [];
-            const updatedIdentifiedSkills =
-              updatedSkillEntries.length > 0
-                ? activeNames
-                : [2, 3, 4].includes(stage) &&
-                  Array.isArray(coachReply.identifiedSkills) &&
-                  coachReply.identifiedSkills.length > 0
-                ? normalizeExistingSessionSkills(coachReply.identifiedSkills)
-                : m.identifiedSkills || [];
+          );
+        } else if (stage === 3 || stage === 4) {
+          updatedSkillEntries = reconcileStage34SkillEntries(
+            m.skillEntries || [],
+            coachReply,
+            stage,
+            {
+              caseTitle: m.title,
+              initialChallenge: m.initialChallenge,
+              history: m.messages,
+              leaderAlternatives: m.leaderAlternatives,
+              chosenAlternative: m.chosenAlternative,
+              legacyIdentifiedSkills: m.identifiedSkills,
+            }
+          );
+        }
+        const activeNames =
+          updatedSkillEntries.length > 0 ? getActiveSkillNames(updatedSkillEntries) : [];
+        const updatedIdentifiedSkills =
+          updatedSkillEntries.length > 0
+            ? activeNames
+            : [2, 3, 4].includes(stage) &&
+              Array.isArray(coachReply.identifiedSkills) &&
+              coachReply.identifiedSkills.length > 0
+            ? normalizeExistingSessionSkills(coachReply.identifiedSkills)
+            : m.identifiedSkills || [];
+        const replyTimestamp = new Date().toISOString();
 
-            updatedSessionSnapshot = {
-              ...m,
-              theme: coachReply.detectedTheme || m.theme,
-              messages: [...m.messages, lidactaMsg],
-              skillEntries: updatedSkillEntries,
-              identifiedSkills: updatedIdentifiedSkills,
-              finalFeedbackReport: generatedReport || m.finalFeedbackReport,
-              lastActiveAt: new Date().toISOString(),
-            };
-            return updatedSessionSnapshot;
-          })
-        );
+        const persistQaReply = await mentorshipService.updateMentorship({
+          mentorshipId: m.id,
+          expectedVersion: getMentorshipVersion(m),
+          theme: coachReply.detectedTheme || m.theme,
+          skillEntries: updatedSkillEntries,
+          identifiedSkills: updatedIdentifiedSkills,
+          ...(generatedReport ? { finalFeedbackReport: generatedReport } : {}),
+          messagesToAppend: [lidactaMsg],
+          lastActiveAt: replyTimestamp,
+          csrfToken: authGuard.csrfToken,
+        });
+
+        if (!persistQaReply.success || !persistQaReply.data?.mentorship) {
+          const errorMsg =
+            persistQaReply.message ||
+            'La sesión QA fue creada, pero no se pudo confirmar la respuesta inicial en el servidor.';
+          setMentorshipsError(errorMsg);
+          showToast(errorMsg, 'error');
+          return persistedSession;
+        }
+
+        persistedSession = persistQaReply.data.mentorship;
+        applyServerMentorshipToState(persistedSession);
 
         showToast(
-          `Sesión de prueba QA iniciada en ${newSession.testScenarioLabel || `Etapa ${stage}`}.`,
+          `Sesión de prueba QA iniciada en ${persistedSession.testScenarioLabel || `Etapa ${stage}`}.`,
           'success'
         );
-        return updatedSessionSnapshot;
+        return persistedSession;
       } else {
         if (stage === 7) {
           throw new Error(data?.error || 'Respuesta inválida de mentor en Etapa 7');
         }
-        const errMsg = {
-          id: `msg_${Date.now()}_err`,
-          caseId: newSession.id,
-          mentorshipId: newSession.id,
-          sender: 'lidacta' as const,
-          text: MENTOR_TEMPORARY_ERROR_TEXT,
-          timestamp: new Date().toISOString(),
-          stage,
-          isError: true,
-        };
-        setMentorships((prev) =>
-          prev.map((m) =>
-            m.id === newSession.id
-              ? { ...m, messages: [...m.messages, errMsg], lastActiveAt: new Date().toISOString() }
-              : m
-          )
-        );
+        showToast(MENTOR_TEMPORARY_ERROR_TEXT, 'error');
       }
     } catch (err) {
       console.error('Error iniciando sesión QA por etapa:', err);
       if (stage === 7) {
         const activeEntriesOrSkills =
-          newSession.skillEntries && newSession.skillEntries.length > 0
-            ? newSession.skillEntries
-            : newSession.identifiedSkills || [];
+          persistedSession.skillEntries && persistedSession.skillEntries.length > 0
+            ? persistedSession.skillEntries
+            : persistedSession.identifiedSkills || [];
         const fallbackReport: FinalFeedbackReport = {
           detectedStrengths: [],
           stageTwoSkills: formatStageTwoSkillsWithEvidence(activeEntriesOrSkills),
-          chosenActions: [newSession.actionPlan?.what || newSession.chosenAlternative || 'Delegación con criterios claros'],
-          stageSixLearnings: [newSession.learnings?.insights || 'Clarificar criterios fortalece la autonomía del equipo.'],
+          chosenActions: [persistedSession.actionPlan?.what || persistedSession.chosenAlternative || 'Delegación con criterios claros'],
+          stageSixLearnings: [persistedSession.learnings?.insights || 'Clarificar criterios fortalece la autonomía del equipo.'],
           recommendationsForAutonomy: [
             'Sostener revisiones por hitos sin asumir tareas operativas',
             'Pedir primero la recomendación del colaborador ante cada consulta',
           ],
           deliveredAt: new Date().toISOString(),
         };
-        setMentorships((prev) =>
-          prev.map((m) =>
-            m.id === newSession.id ? { ...m, finalFeedbackReport: fallbackReport } : m
-          )
-        );
+        const reportRes = await mentorshipService.updateMentorship({
+          mentorshipId: persistedSession.id,
+          expectedVersion: getMentorshipVersion(persistedSession),
+          finalFeedbackReport: fallbackReport,
+          lastActiveAt: new Date().toISOString(),
+          csrfToken: authGuard.csrfToken,
+        });
+        if (reportRes.success && reportRes.data?.mentorship) {
+          persistedSession = reportRes.data.mentorship;
+          applyServerMentorshipToState(persistedSession);
+        } else {
+          showToast(
+            reportRes.message || 'No se pudo guardar el reporte inicial QA en el servidor.',
+            'error'
+          );
+        }
       }
     } finally {
       setIsSendingMessage(false);
     }
 
-    return newSession;
+    return persistedSession;
   };
 
   const deleteTestSession = (sessionId: string) => {
     const isAdmin = isVerifiedAdminSession({ isAuthenticated, sessionUser });
-    if (!isAdmin) return;
+    if (!isAdmin || !sessionUser) {
+      showToast('Acceso denegado: solo el administrador QA autorizado puede eliminar sesiones QA.', 'error');
+      return;
+    }
 
-    const target = mentorships.find((m) => m.id === sessionId);
+    const target = mentorshipsRef.current.find((m) => m.id === sessionId);
     if (!target || !target.isTestSession) {
       showToast('Solo es posible eliminar sesiones marcadas como prueba QA.', 'warning');
       return;
     }
 
-    try {
-      localStorage.removeItem(`lidacta_stage5_comment_${sessionId}`);
-    } catch {}
-
-    const remaining = mentorships.filter((m) => m.id !== sessionId);
-    setMentorships(remaining);
-
-    if (activeMentorshipId === sessionId) {
-      const nextQa = remaining.find((m) => m.isTestSession && m.leaderId === QA_TEST_LEADER_ID);
-      setActiveMentorshipIdState(nextQa ? nextQa.id : null);
+    if (target.leaderId !== sessionUser.id) {
+      showToast('Solo puedes eliminar tus propias sesiones QA creadas en el servidor.', 'error');
+      return;
     }
-    showToast('Sesión de prueba eliminada.', 'info');
+
+    const mutationKey = `delete:${sessionId}`;
+    if (inFlightMentorshipMutationsRef.current.has(mutationKey)) {
+      return;
+    }
+    inFlightMentorshipMutationsRef.current.add(mutationKey);
+
+    void mentorshipService
+      .deleteQaMentorship({
+        mentorshipId: sessionId,
+        companyId: sessionUser.companyId,
+        csrfToken: csrfTokenRef.current || readCsrfCookie(),
+      })
+      .then((res) => {
+        if (!res.success || !res.data?.deleted) {
+          const errorMsg =
+            res.message || 'No se pudo eliminar la sesión QA en PostgreSQL.';
+          setMentorshipsError(errorMsg);
+          showToast(errorMsg, 'error');
+          return;
+        }
+
+        try {
+          localStorage.removeItem(`lidacta_stage5_comment_${sessionId}`);
+        } catch {}
+
+        const remaining = mentorshipsRef.current.filter((m) => m.id !== sessionId);
+        mentorshipsSourceRef.current = 'server';
+        setMentorshipsSource('server');
+        setMentorshipsError(null);
+        commitMentorships(() => remaining);
+
+        if (activeMentorshipIdRef.current === sessionId) {
+          const nextQa = remaining.find(
+            (m) =>
+              m.isTestSession &&
+              (m.leaderId === sessionUser.id || m.leaderId === QA_TEST_LEADER_ID)
+          );
+          const nextId = nextQa ? nextQa.id : null;
+          activeMentorshipIdRef.current = nextId;
+          setActiveMentorshipIdState(nextId);
+        }
+        showToast('Sesión de prueba eliminada en el servidor.', 'info');
+      })
+      .finally(() => {
+        inFlightMentorshipMutationsRef.current.delete(mutationKey);
+      });
   };
 
   const clearAllTestSessions = (): number => {
     const isAdmin = isVerifiedAdminSession({ isAuthenticated, sessionUser });
     if (!isAdmin) return 0;
 
-    const testSessions = mentorships.filter((m) => m.isTestSession);
-    if (testSessions.length === 0) return 0;
-
-    testSessions.forEach((ts) => {
-      try {
-        localStorage.removeItem(`lidacta_stage5_comment_${ts.id}`);
-      } catch {}
-    });
-
-    const remaining = mentorships.filter((m) => !m.isTestSession);
-    setMentorships(remaining);
-
-    if (testSessions.some((ts) => ts.id === activeMentorshipId)) {
-      if (currentUser.id === QA_TEST_LEADER_ID) {
-        setActiveMentorshipIdState(null);
-      } else {
-        const nextReal =
-          remaining.find((m) => m.leaderId === currentUser.id && m.status !== 'completed') ||
-          remaining.find((m) => m.leaderId === currentUser.id);
-        setActiveMentorshipIdState(nextReal ? nextReal.id : null);
-      }
-    }
-
     showToast(
-      `Se eliminaron ${testSessions.length} ${testSessions.length === 1 ? 'sesión de prueba' : 'sesiones de prueba'}.`,
-      'success'
+      'La eliminación masiva está deshabilitada por seguridad. Elimina cada sesión QA de forma individual.',
+      'warning'
     );
-    return testSessions.length;
+    return 0;
   };
 
   const switchUser = (userId: string) => {
@@ -3531,17 +3988,28 @@ El Equipo de Lidacta`;
       isTestSession?: boolean;
     }
   ): Promise<MentorshipSession> => {
-    const company = buildSafeMentorCompanyContext({
-      companyId: currentUser.companyId,
-      companyName: currentUser.companyName,
-      companies,
-    });
-    const isQaSession = Boolean(options?.isTestSession || currentUser.id === QA_TEST_LEADER_ID);
+    const authGuard = assertAuthenticatedMentorshipWriter();
+    if (!authGuard.allowed || !authGuard.user) {
+      const errorMsg = authGuard.message || 'No autorizado para crear mentorías.';
+      showToast(errorMsg, 'error');
+      throw new Error(errorMsg);
+    }
+
+    const actorUser = authGuard.user;
+    const isAdminActor = actorUser.role === 'admin';
+    const isQaSession = isAdminActor;
+    if (!isAdminActor && options?.isTestSession) {
+      const errorMsg = 'Un líder solo puede crear mentorías reales.';
+      showToast(errorMsg, 'error');
+      throw new Error(errorMsg);
+    }
+
     const newSessionId = `${isQaSession ? 'ment_qa_' : 'ment_'}${Date.now()}`;
     const initialStage = options?.stage || 1;
     const sessionTitle =
       options?.title?.trim() ||
       challengeText.slice(0, 60) + (challengeText.length > 60 ? '...' : '');
+    const nowIso = new Date().toISOString();
 
     const stageNames: Record<StageNumber, string> = {
       1: 'Detectar qué sucede',
@@ -3553,77 +4021,90 @@ El Equipo de Lidacta`;
       7: 'Cierre y retroalimentación',
     };
 
-    const newSession: MentorshipSession = {
+    const initialMessage = {
+      id: `msg_${Date.now()}_lead`,
+      caseId: newSessionId,
+      mentorshipId: newSessionId,
+      sender: 'leader' as const,
+      text: challengeText,
+      timestamp: nowIso,
+      stage: initialStage,
+    };
+
+    const createRes = await mentorshipService.createMentorship({
       id: newSessionId,
-      leaderId: currentUser.id,
-      leaderName: currentUser.name,
-      companyId: currentUser.companyId,
-      companyName: currentUser.companyName,
-      leaderArea: currentUser.area,
       title: sessionTitle,
       initialChallenge: challengeText,
-      currentStage: initialStage,
       theme: 'Alineación y Comunicación',
       status: initialStage === 7 ? 'completed' : initialStage === 5 ? 'in_action' : 'active',
       priority: options?.priority || 'media',
-      startedAt: new Date().toISOString(),
-      lastActiveAt: new Date().toISOString(),
+      currentStage: initialStage,
+      startedAt: nowIso,
+      lastActiveAt: nowIso,
       stageHistory: [
         {
           stage: initialStage,
           stageName: stageNames[initialStage],
-          enteredAt: new Date().toISOString(),
+          enteredAt: nowIso,
         },
       ],
-      messages: [
-        {
-          id: `msg_${Date.now()}_lead`,
-          caseId: newSessionId,
-          mentorshipId: newSessionId,
-          sender: 'leader',
-          text: challengeText,
-          timestamp: new Date().toISOString(),
-          stage: initialStage,
-        },
-      ],
-      identifiedSkills: [],
-      skillEntries: [],
-      ...(isQaSession ? { isTestSession: true, testScenarioLabel: `Etapa ${initialStage} (QA)` } : {}),
-    };
+      messages: [initialMessage],
+      ...(isQaSession
+        ? {
+            isTestSession: true,
+            testScenarioLabel: `Etapa ${initialStage} (QA)`,
+          }
+        : {}),
+      csrfToken: authGuard.csrfToken,
+    });
 
-    commitMentorships((prev) => [newSession, ...prev]);
-    setActiveMentorshipIdState(newSessionId);
+    if (!createRes.success || !createRes.data?.mentorship) {
+      const errorMsg =
+        createRes.message || 'No se pudo crear la mentoría en PostgreSQL.';
+      setMentorshipsError(errorMsg);
+      showToast(errorMsg, 'error');
+      throw new Error(errorMsg);
+    }
+
+    let persistedSession: HydratedMentorshipSession = createRes.data.mentorship;
+    applyServerMentorshipToState(persistedSession, { makeActive: true });
+
+    const company = buildSafeMentorCompanyContext({
+      companyId: persistedSession.companyId,
+      companyName: persistedSession.companyName,
+      companies,
+    });
 
     // Notify HR about new case started (only for real sessions, never QA test sessions)
-    if (!isQaSession) {
+    if (!persistedSession.isTestSession) {
       const hrNotification: NotificationItem = {
         id: `notif_${Date.now()}_case_start`,
         recipientRole: 'hr',
-        companyId: currentUser.companyId,
+        companyId: persistedSession.companyId,
         title: 'Líder inició acompañamiento en Lidacta',
-        message: `${currentUser.name} ha empezado a usar Lidacta para abordar un reto de liderazgo: "${sessionTitle}".`,
+        message: `${persistedSession.leaderName} ha empezado a usar Lidacta para abordar un reto de liderazgo: "${sessionTitle}".`,
         type: 'case_started',
         timestamp: new Date().toISOString(),
         read: false,
         emailSimulated: {
-          to: `recursos.humanos@${currentUser.companyName.toLowerCase().replace(/\s+/g, '')}.com`,
-          subject: `Lidacta: ${currentUser.name} ha empezado a usar Lidacta`,
-          bodyText: `Estimada responsable de Recursos Humanos,\n\nTe informamos que ${currentUser.name} ha iniciado un proceso de acompañamiento en Lidacta para resolver una situación de liderazgo en su equipo.\n\nPor rigurosa confidencialidad, el contenido de su conversación es privado. Recibirás una notificación cuando concluya las 7 etapas de la metodología.\n\nAtentamente,\nEquipo Lidacta`,
+          to: `recursos.humanos@${persistedSession.companyName.toLowerCase().replace(/\s+/g, '')}.com`,
+          subject: `Lidacta: ${persistedSession.leaderName} ha empezado a usar Lidacta`,
+          bodyText: `Estimada responsable de Recursos Humanos,\n\nTe informamos que ${persistedSession.leaderName} ha iniciado un proceso de acompañamiento en Lidacta para resolver una situación de liderazgo en su equipo.\n\nPor rigurosa confidencialidad, el contenido de su conversación es privado. Recibirás una notificación cuando concluya las 7 etapas de la metodología.\n\nAtentamente,\nEquipo Lidacta`,
         },
       };
       setNotifications((prev) => [hrNotification, ...prev]);
     }
 
     // Send first message to API with explicit caseId isolation
-    acquireCaseOperationLock(activeCaseOperationsRef.current, newSessionId, 'message');
-    setCaseSending(newSessionId, true);
+    acquireCaseOperationLock(activeCaseOperationsRef.current, persistedSession.id, 'message');
+    setCaseSending(persistedSession.id, true);
     setIsSendingMessage(true);
     try {
       const response = await postMentorRespondRequest({
-        csrfToken: csrfTokenRef.current || readCsrfCookie(),
+        csrfToken: authGuard.csrfToken,
         payload: {
-          caseId: newSessionId,
-          mentorshipId: newSessionId,
+          caseId: persistedSession.id,
+          mentorshipId: persistedSession.id,
           stage: initialStage,
           activeStage: initialStage,
           leaderProfile: currentUser,
@@ -3636,7 +4117,7 @@ El Equipo de Lidacta`;
           message: challengeText,
           identifiedSkills: [],
           skillEntries: [],
-          sessionData: stripSessionMessagesForApi(newSession),
+          sessionData: stripSessionMessagesForApi(persistedSession),
         },
       });
 
@@ -3649,13 +4130,14 @@ El Equipo de Lidacta`;
         data.data?.replyText;
       if (isValidMentorApiResponse(response, data, resolvedReply)) {
         const coachReply = data.data || {};
+        const replyTs = new Date().toISOString();
         const replyMsg = {
           id: `msg_${Date.now()}_lid`,
-          caseId: newSessionId,
-          mentorshipId: newSessionId,
+          caseId: persistedSession.id,
+          mentorshipId: persistedSession.id,
           sender: 'lidacta' as const,
           text: resolvedReply,
-          timestamp: new Date().toISOString(),
+          timestamp: replyTs,
           stage: initialStage,
         };
 
@@ -3666,65 +4148,46 @@ El Equipo de Lidacta`;
           ? coachReply.identifiedSkills
           : [];
 
-        setMentorships((prev) =>
-          prev.map((m) =>
-            m.id === newSessionId
-              ? {
-                  ...m,
-                  theme: coachReply.detectedTheme || m.theme,
-                  messages: [...m.messages, replyMsg],
-                  skillEntries: m.skillEntries && m.skillEntries.length > 0 ? m.skillEntries : returnedSkillEntries,
-                  identifiedSkills: m.identifiedSkills && m.identifiedSkills.length > 0 ? m.identifiedSkills : returnedIdentifiedSkills,
-                  lastActiveAt: new Date().toISOString(),
-                }
-              : m
-          )
-        );
+        const updateRes = await mentorshipService.updateMentorship({
+          mentorshipId: persistedSession.id,
+          expectedVersion: getMentorshipVersion(persistedSession),
+          theme: coachReply.detectedTheme || persistedSession.theme,
+          skillEntries:
+            persistedSession.skillEntries && persistedSession.skillEntries.length > 0
+              ? persistedSession.skillEntries
+              : returnedSkillEntries,
+          identifiedSkills:
+            persistedSession.identifiedSkills && persistedSession.identifiedSkills.length > 0
+              ? persistedSession.identifiedSkills
+              : returnedIdentifiedSkills,
+          messagesToAppend: [replyMsg],
+          lastActiveAt: replyTs,
+          csrfToken: authGuard.csrfToken,
+        });
+
+        if (updateRes.success && updateRes.data?.mentorship) {
+          persistedSession = updateRes.data.mentorship;
+          applyServerMentorshipToState(persistedSession);
+        } else {
+          const errorMsg =
+            updateRes.message ||
+            'La mentoría se creó, pero no se pudo guardar la respuesta inicial de Lidacta.';
+          setMentorshipsError(errorMsg);
+          showToast(errorMsg, 'error');
+        }
       } else {
-        const errMsg = {
-          id: `msg_${Date.now()}_err`,
-          caseId: newSessionId,
-          mentorshipId: newSessionId,
-          sender: 'lidacta' as const,
-          text: MENTOR_TEMPORARY_ERROR_TEXT,
-          timestamp: new Date().toISOString(),
-          stage: initialStage,
-          isError: true,
-        };
-        setMentorships((prev) =>
-          prev.map((m) =>
-            m.id === newSessionId
-              ? { ...m, messages: [...m.messages, errMsg], lastActiveAt: new Date().toISOString() }
-              : m
-          )
-        );
+        showToast(MENTOR_TEMPORARY_ERROR_TEXT, 'error');
       }
     } catch (err) {
       console.error('Error starting mentorship:', err);
-      const errMsg = {
-        id: `msg_${Date.now()}_err`,
-        caseId: newSessionId,
-        mentorshipId: newSessionId,
-        sender: 'lidacta' as const,
-        text: MENTOR_TEMPORARY_ERROR_TEXT,
-        timestamp: new Date().toISOString(),
-        stage: initialStage,
-        isError: true,
-      };
-      setMentorships((prev) =>
-        prev.map((m) =>
-          m.id === newSessionId
-            ? { ...m, messages: [...m.messages, errMsg], lastActiveAt: new Date().toISOString() }
-            : m
-        )
-      );
+      showToast(MENTOR_TEMPORARY_ERROR_TEXT, 'error');
     } finally {
       setIsSendingMessage(false);
-      releaseCaseOperationLock(activeCaseOperationsRef.current, newSessionId);
-      setCaseSending(newSessionId, false);
+      releaseCaseOperationLock(activeCaseOperationsRef.current, persistedSession.id);
+      setCaseSending(persistedSession.id, false);
     }
 
-    return newSession;
+    return persistedSession;
   };
 
   const lastAlertTimestampRef = useRef<{ [key: string]: number }>({});
@@ -3847,6 +4310,12 @@ El Equipo de Lidacta`;
   const sendMessageInActiveSession = async (text: string, isPractice: boolean = false) => {
     if (!activeMentorship || !text.trim()) return;
 
+    const authGuard = assertAuthenticatedMentorshipWriter();
+    if (!authGuard.allowed) {
+      showToast(authGuard.message || 'No autorizado para enviar mensajes.', 'error');
+      return;
+    }
+
     const currentCaseId = activeMentorship.id;
     const targetSession =
       mentorshipsRef.current.find((m) => m.id === currentCaseId) || activeMentorship;
@@ -3888,18 +4357,29 @@ El Equipo de Lidacta`;
         isLeaderVoiceQuote: text.length < 140, // Format short insights nicely
       };
 
-      // UI state: preserve all accumulated messages (including technical error notifications and retries) in chronological order
-      commitMentorships((prev) =>
-        prev.map((m) =>
-          m.id === currentCaseId
-            ? {
-                ...m,
-                stageReadyToAdvance: null,
-                messages: [...(m.messages || []), leaderMsg],
-                lastActiveAt: leaderMsgTimestamp,
-              }
-            : m
-        )
+      const saveLeaderRes = await mentorshipService.appendMessages({
+        mentorshipId: currentCaseId,
+        messages: [leaderMsg],
+        expectedVersion: getMentorshipVersion(targetSession),
+        lastActiveAt: leaderMsgTimestamp,
+        csrfToken: authGuard.csrfToken,
+      });
+
+      if (!saveLeaderRes.success || !saveLeaderRes.data) {
+        const errorMsg =
+          saveLeaderRes.message ||
+          'No se pudo guardar tu mensaje en PostgreSQL. Tu texto no se ha perdido; intenta reenviar.';
+        setMentorshipsError(errorMsg);
+        showToast(errorMsg, 'error');
+        return;
+      }
+
+      const confirmedVersionAfterLeader = saveLeaderRes.data.version;
+      applyServerMessagesToState(
+        currentCaseId,
+        confirmedVersionAfterLeader,
+        saveLeaderRes.data.allMessages,
+        leaderMsgTimestamp
       );
 
       if (currentStage === 5 && !targetSession.isTestSession) {
@@ -3910,7 +4390,7 @@ El Equipo de Lidacta`;
       }
 
       const response = await postMentorRespondRequest({
-        csrfToken: csrfTokenRef.current || readCsrfCookie(),
+        csrfToken: authGuard.csrfToken,
         payload: {
           caseId: currentCaseId,
           mentorshipId: currentCaseId,
@@ -3973,119 +4453,130 @@ El Equipo de Lidacta`;
           stage: currentStage,
         };
 
-        let committedTargetSession: MentorshipSession | undefined;
+        const liveBeforeReply =
+          mentorshipsRef.current.find((m) => m.id === currentCaseId) || targetSession;
+        const baseSession =
+          validatedStage6Correction === 'not_executed'
+            ? reconcileStage6ExecutionState(liveBeforeReply, 'not_executed')
+            : liveBeforeReply;
 
-        commitMentorships((prev) =>
-          prev.map((m) => {
-            if (m.id !== currentCaseId) return m;
-
-            const baseSession =
-              validatedStage6Correction === 'not_executed'
-                ? reconcileStage6ExecutionState(m, 'not_executed')
-                : m;
-
-            // Manejo estructurado de skillEntries:
-            // En etapa 2: preserva habilidades legadas, evita duplicados y valida evidencia observable en nuevas habilidades.
-            // En etapas 3 y 4: protege entradas previas, historiales y estatus frente a respuestas parciales vía consolidateSkillEntries.
-            // En etapas 1, 5, 6 y 7: se conservan intactas las entradas existentes de la sesión (m.skillEntries).
-            let newSkillEntries: LeadershipSkillEntry[] = baseSession.skillEntries || [];
-            if (currentStage === 2) {
-              newSkillEntries = reconcileStage2SkillEntries(
-                baseSession.skillEntries || [],
-                Array.isArray(coachReply.skillEntries) ? coachReply.skillEntries : [],
-                {
-                  caseTitle: baseSession.title,
-                  initialChallenge: baseSession.initialChallenge,
-                  history: baseSession.messages,
-                  latestUserMessage: text,
-                  legacyIdentifiedSkills: baseSession.identifiedSkills,
-                }
-              );
-            } else if (currentStage === 3 || currentStage === 4) {
-              newSkillEntries = reconcileStage34SkillEntries(
-                baseSession.skillEntries || [],
-                coachReply,
-                currentStage,
-                {
-                  caseTitle: baseSession.title,
-                  initialChallenge: baseSession.initialChallenge,
-                  history: baseSession.messages,
-                  latestUserMessage: text,
-                  leaderAlternatives: baseSession.leaderAlternatives,
-                  chosenAlternative: baseSession.chosenAlternative,
-                  legacyIdentifiedSkills: baseSession.identifiedSkills,
-                }
-              );
-            } else if (
-              (!baseSession.skillEntries || baseSession.skillEntries.length === 0) &&
-              Array.isArray(baseSession.identifiedSkills) &&
-              baseSession.identifiedSkills.length > 0 &&
-              Array.isArray(coachReply.skillEntries) &&
-              coachReply.skillEntries.length > 0
-            ) {
-              newSkillEntries = coachReply.skillEntries;
+        let newSkillEntries: LeadershipSkillEntry[] = baseSession.skillEntries || [];
+        if (currentStage === 2) {
+          newSkillEntries = reconcileStage2SkillEntries(
+            baseSession.skillEntries || [],
+            Array.isArray(coachReply.skillEntries) ? coachReply.skillEntries : [],
+            {
+              caseTitle: baseSession.title,
+              initialChallenge: baseSession.initialChallenge,
+              history: baseSession.messages,
+              latestUserMessage: text,
+              legacyIdentifiedSkills: baseSession.identifiedSkills,
             }
+          );
+        } else if (currentStage === 3 || currentStage === 4) {
+          newSkillEntries = reconcileStage34SkillEntries(
+            baseSession.skillEntries || [],
+            coachReply,
+            currentStage,
+            {
+              caseTitle: baseSession.title,
+              initialChallenge: baseSession.initialChallenge,
+              history: baseSession.messages,
+              latestUserMessage: text,
+              leaderAlternatives: baseSession.leaderAlternatives,
+              chosenAlternative: baseSession.chosenAlternative,
+              legacyIdentifiedSkills: baseSession.identifiedSkills,
+            }
+          );
+        } else if (
+          (!baseSession.skillEntries || baseSession.skillEntries.length === 0) &&
+          Array.isArray(baseSession.identifiedSkills) &&
+          baseSession.identifiedSkills.length > 0 &&
+          Array.isArray(coachReply.skillEntries) &&
+          coachReply.skillEntries.length > 0
+        ) {
+          newSkillEntries = coachReply.skillEntries;
+        }
 
-            // Sincronización de identifiedSkills para retrocompatibilidad:
-            // Si existen skillEntries, extraemos los nombres de las habilidades activas (vigente o precisada) con getActiveSkillNames.
-            // Si no hay skillEntries, recurrimos a coachReply.identifiedSkills (en 3, 4) o mantenemos m.identifiedSkills.
-            const activeSkillNamesFromEntries = newSkillEntries.length > 0 ? getActiveSkillNames(newSkillEntries) : [];
-            const newSkills =
-              newSkillEntries.length > 0
-                ? activeSkillNamesFromEntries
-                : [3, 4].includes(currentStage) && Array.isArray(coachReply.identifiedSkills)
-                ? normalizeExistingSessionSkills(coachReply.identifiedSkills)
-                : baseSession.identifiedSkills
-                ? normalizeExistingSessionSkills(baseSession.identifiedSkills)
-                : [];
+        const activeSkillNamesFromEntries =
+          newSkillEntries.length > 0 ? getActiveSkillNames(newSkillEntries) : [];
+        const newSkills =
+          newSkillEntries.length > 0
+            ? activeSkillNamesFromEntries
+            : [3, 4].includes(currentStage) && Array.isArray(coachReply.identifiedSkills)
+            ? normalizeExistingSessionSkills(coachReply.identifiedSkills)
+            : baseSession.identifiedSkills
+            ? normalizeExistingSessionSkills(baseSession.identifiedSkills)
+            : [];
 
-            const authoritativeEntries =
-              newSkillEntries.length > 0 ? newSkillEntries : baseSession.skillEntries;
-            const authoritativeLegacySkills =
-              newSkills.length > 0 ? newSkills : baseSession.identifiedSkills;
+        const authoritativeEntries =
+          newSkillEntries.length > 0 ? newSkillEntries : baseSession.skillEntries;
+        const authoritativeLegacySkills =
+          newSkills.length > 0 ? newSkills : baseSession.identifiedSkills;
 
-            // In Stage 5, the leader personally writes and owns their Action Plan.
-            // Any suggestions or drafts provided by Lidacta in the conversation remain in the chat only
-            // and are NEVER automatically populated into m.actionPlan.
-            const verifiedStage7Feedback =
-              currentStage === 7 &&
-              coachReply.finalFeedback &&
-              isVerifiedGeminiResponse(data, { requireExplicitVerification: true })
-                ? buildStage7FinalFeedbackReport(
-                    coachReply.finalFeedback,
-                    authoritativeEntries,
-                    authoritativeLegacySkills,
-                    new Date().toISOString(),
-                    {
+        const replyCommitIso = new Date().toISOString();
+        const verifiedStage7Feedback =
+          currentStage === 7 &&
+          coachReply.finalFeedback &&
+          isVerifiedGeminiResponse(data, { requireExplicitVerification: true })
+            ? buildStage7FinalFeedbackReport(
+                coachReply.finalFeedback,
+                authoritativeEntries,
+                authoritativeLegacySkills,
+                replyCommitIso,
+                {
+                  actionPlan: baseSession.actionPlan,
+                  learnings: baseSession.learnings,
+                  actionPlanExecutionStatus: resolveStage6ExecutionStatus(baseSession),
+                  chosenAlternative: baseSession.chosenAlternative,
+                  conversationHistory: baseSession.messages,
+                }
+              )
+            : undefined;
+
+        const nextStageReadyToAdvance =
+          stageAdvanceSignal !== null ? stageAdvanceSignal : null;
+
+        const persistReplyRes = await mentorshipService.updateMentorship({
+          mentorshipId: currentCaseId,
+          expectedVersion: confirmedVersionAfterLeader,
+          stageReadyToAdvance: nextStageReadyToAdvance,
+          theme: coachReply.detectedTheme || baseSession.theme,
+          skillEntries: newSkillEntries,
+          identifiedSkills: newSkills,
+          ...(coachReply.suggestedAlternatives
+            ? { suggestedAlternatives: coachReply.suggestedAlternatives }
+            : {}),
+          ...(validatedStage6Correction === 'not_executed'
+            ? {
+                actionPlanExecutionStatus: 'not_executed',
+                stage6ExecutionVerified: baseSession.stage6ExecutionVerified,
+                ...(baseSession.actionPlan
+                  ? {
                       actionPlan: baseSession.actionPlan,
-                      learnings: baseSession.learnings,
-                      actionPlanExecutionStatus: resolveStage6ExecutionStatus(baseSession),
-                      chosenAlternative: baseSession.chosenAlternative,
-                      conversationHistory: baseSession.messages,
+                      actionPlanCompleted: Boolean(baseSession.actionPlan.isCompleted),
+                      actionPlanCompletedAt: baseSession.actionPlan.completedAt ?? null,
                     }
-                  )
-                : undefined;
+                  : {}),
+              }
+            : {}),
+          ...(verifiedStage7Feedback ? { finalFeedbackReport: verifiedStage7Feedback } : {}),
+          messagesToAppend: [lidactaMsg],
+          lastActiveAt: replyCommitIso,
+          csrfToken: authGuard.csrfToken,
+        });
 
-            const updatedTargetSession: MentorshipSession = {
-              ...baseSession,
-              stageReadyToAdvance:
-                stageAdvanceSignal !== null ? stageAdvanceSignal : baseSession.stageReadyToAdvance,
-              messages: [...baseSession.messages, lidactaMsg],
-              theme: coachReply.detectedTheme || baseSession.theme,
-              skillEntries: newSkillEntries,
-              identifiedSkills: newSkills,
-              suggestedAlternatives:
-                coachReply.suggestedAlternatives || baseSession.suggestedAlternatives,
-              actionPlan: baseSession.actionPlan,
-              finalFeedbackReport: verifiedStage7Feedback || baseSession.finalFeedbackReport,
-              lastActiveAt: new Date().toISOString(),
-            };
-            committedTargetSession = updatedTargetSession;
-            return updatedTargetSession;
-          })
-        );
+        if (!persistReplyRes.success || !persistReplyRes.data?.mentorship) {
+          const errorMsg =
+            persistReplyRes.message ||
+            'Tu mensaje se guardó, pero no se pudo confirmar la respuesta de Lidacta en PostgreSQL.';
+          setMentorshipsError(errorMsg);
+          showToast(errorMsg, 'error');
+          return;
+        }
 
-        const resolvedTargetSession = committedTargetSession || targetSession;
+        const resolvedTargetSession = persistReplyRes.data.mentorship;
+        applyServerMentorshipToState(resolvedTargetSession);
 
         // Despacho automático de correo para Etapa 7 exclusivamente con respuesta verificada de Gemini y reporte válido
         const generatedStage7Report: FinalFeedbackReport | undefined =
@@ -4175,43 +4666,11 @@ El Equipo de Lidacta`;
           }
         }
       } else {
-        const errMsg = {
-          id: `msg_${Date.now()}_err`,
-          caseId: currentCaseId,
-          mentorshipId: currentCaseId,
-          sender: 'lidacta' as const,
-          text: 'Lidacta no pudo responder en este momento. Por favor reintenta.',
-          timestamp: new Date().toISOString(),
-          stage: currentStage,
-          isError: true,
-        };
-        commitMentorships((prev) =>
-          prev.map((m) =>
-            m.id === currentCaseId
-              ? { ...m, messages: [...m.messages, errMsg], lastActiveAt: new Date().toISOString() }
-              : m
-          )
-        );
+        showToast('Lidacta no pudo responder en este momento. Tu mensaje quedó guardado; por favor reintenta.', 'error');
       }
     } catch (error) {
       console.error('Error detallado del chat:', error);
-      const errMsg = {
-        id: `msg_${Date.now()}_err`,
-        caseId: currentCaseId,
-        mentorshipId: currentCaseId,
-        sender: 'lidacta' as const,
-        text: 'Lidacta no pudo responder en este momento. Por favor reintenta.',
-        timestamp: new Date().toISOString(),
-        stage: currentStage,
-        isError: true,
-      };
-      commitMentorships((prev) =>
-        prev.map((m) =>
-          m.id === currentCaseId
-            ? { ...m, messages: [...m.messages, errMsg], lastActiveAt: new Date().toISOString() }
-            : m
-        )
-      );
+      showToast('Lidacta no pudo responder en este momento. Por favor reintenta.', 'error');
     } finally {
       setIsSendingMessage(false);
       releaseCaseOperationLock(activeCaseOperationsRef.current, currentCaseId);
@@ -4482,6 +4941,12 @@ El Equipo de Lidacta`;
 
   const advanceStage = async (targetStage?: StageNumber): Promise<boolean> => {
     if (!activeMentorship) return false;
+    const authGuard = assertAuthenticatedMentorshipWriter();
+    if (!authGuard.allowed) {
+      showToast(authGuard.message || 'No autorizado para cambiar de etapa.', 'error');
+      return false;
+    }
+
     return executeTransactionalStageTransition({
       activeCaseId: activeMentorship.id,
       targetStage,
@@ -4500,41 +4965,88 @@ El Equipo de Lidacta`;
       onStageTransitionCommitted: (committedSession) => {
         syncStage5TrackerSnapshot(committedSession);
       },
-      csrfToken: csrfTokenRef.current || readCsrfCookie(),
+      csrfToken: authGuard.csrfToken,
+      persistTransition: async (candidate, meta) => {
+        const res = await mentorshipService.transitionStage({
+          mentorshipId: candidate.id,
+          expectedVersion: meta.expectedVersion,
+          ...meta.fields,
+          messagesToAppend: meta.messagesToAppend,
+          csrfToken: authGuard.csrfToken,
+        });
+        if (!res.success || !res.data?.mentorship) {
+          const errorMsg =
+            res.message || 'No se pudo confirmar la transición de etapa en PostgreSQL.';
+          setMentorshipsError(errorMsg);
+          return { success: false, message: errorMsg };
+        }
+        mentorshipsSourceRef.current = 'server';
+        setMentorshipsSource('server');
+        setMentorshipsError(null);
+        return { success: true, mentorship: res.data.mentorship };
+      },
     });
   };
 
   const setStageReadyToAdvance = (stage: StageNumber | null) => {
     if (!activeMentorship) return;
+    const authGuard = assertAuthenticatedMentorshipWriter();
+    if (!authGuard.allowed) {
+      showToast(authGuard.message || 'No autorizado para actualizar la mentoría.', 'error');
+      return;
+    }
     const currentCaseId = activeMentorship.id;
     const latestSession =
       mentorshipsRef.current.find((m) => m.id === currentCaseId) || activeMentorship;
+    const mutationKey = `ready:${currentCaseId}`;
+    if (inFlightMentorshipMutationsRef.current.has(mutationKey)) return;
+    inFlightMentorshipMutationsRef.current.add(mutationKey);
     const now = new Date().toISOString();
-    commitMentorships((prev) =>
-      prev.map((m) =>
-        m.id === currentCaseId
-          ? {
-              ...m,
-              stageReadyToAdvance: stage,
-              lastActiveAt: now,
-            }
-          : m
-      )
-    );
-    if (latestSession.currentStage === 5 && !latestSession.isTestSession) {
-      syncStage5TrackerSnapshot(latestSession, {
-        currentStage: 5,
+
+    void mentorshipService
+      .updateMentorship({
+        mentorshipId: currentCaseId,
+        expectedVersion: getMentorshipVersion(latestSession),
+        stageReadyToAdvance: stage,
         lastActiveAt: now,
+        csrfToken: authGuard.csrfToken,
+      })
+      .then((res) => {
+        if (!res.success || !res.data?.mentorship) {
+          const errorMsg =
+            res.message || 'No se pudo actualizar el estado de avance en el servidor.';
+          setMentorshipsError(errorMsg);
+          showToast(errorMsg, 'error');
+          return;
+        }
+        const saved = res.data.mentorship;
+        applyServerMentorshipToState(saved);
+        if (saved.currentStage === 5 && !saved.isTestSession) {
+          syncStage5TrackerSnapshot(saved, {
+            currentStage: 5,
+            lastActiveAt: saved.lastActiveAt,
+          });
+        }
+      })
+      .finally(() => {
+        inFlightMentorshipMutationsRef.current.delete(mutationKey);
       });
-    }
   };
 
-  const updateActionPlan = (plan: MentorshipSession['actionPlan']): boolean => {
+  const updateActionPlan = async (plan: MentorshipSession['actionPlan']): Promise<boolean> => {
     if (!activeMentorship || !plan) return false;
+    const authGuard = assertAuthenticatedMentorshipWriter();
+    if (!authGuard.allowed) {
+      showToast(authGuard.message || 'No autorizado para guardar el Plan de Acción.', 'error');
+      return false;
+    }
     const currentCaseId = activeMentorship.id;
     const latestSession =
       mentorshipsRef.current.find((m) => m.id === currentCaseId) || activeMentorship;
     if (!latestSession) return false;
+    const mutationKey = `action_plan:${currentCaseId}`;
+    if (inFlightMentorshipMutationsRef.current.has(mutationKey)) return false;
+    inFlightMentorshipMutationsRef.current.add(mutationKey);
 
     const now = new Date().toISOString();
     const stage5Time = plan.stage5EnteredAt || latestSession.stage5EnteredAt || now;
@@ -4551,58 +5063,69 @@ El Equipo de Lidacta`;
       stage5EnteredAt: stage5Time,
     };
 
-    let updated = false;
-    commitMentorships((prev) =>
-      prev.map((m) => {
-        if (m.id !== currentCaseId) return m;
-        updated = true;
-        return {
-          ...m,
-          actionPlan: updatedPlan,
-          shareActionPlanWithHR: isShared,
-          actionPlanShared: isShared,
-          stage5EnteredAt: stage5Time,
-          status: 'in_action',
-          lastActiveAt: now,
-        };
-      })
-    );
-
-    if (!updated) return false;
-
-    // Create action reminder notification for leader (only for real sessions)
-    if (!latestSession.isTestSession) {
-      syncStage5TrackerSnapshot(latestSession, {
-        currentStage: Math.max(5, latestSession.currentStage) as StageNumber,
+    try {
+      const res = await mentorshipService.updateMentorship({
+        mentorshipId: currentCaseId,
+        expectedVersion: getMentorshipVersion(latestSession),
         actionPlan: updatedPlan,
-        stage5EnteredAt: stage5Time,
-        lastActiveAt: now,
         actionPlanCompleted: Boolean(updatedPlan.isCompleted),
         actionPlanCompletedAt: updatedPlan.isCompleted
           ? updatedPlan.completedAt || now
           : null,
+        stage5EnteredAt: stage5Time,
+        status: 'in_action',
+        lastActiveAt: now,
+        csrfToken: authGuard.csrfToken,
       });
 
-      const reminderNotif: NotificationItem = {
-        id: `notif_${Date.now()}_reminder`,
-        recipientRole: 'leader',
-        recipientUserId: latestSession.leaderId,
-        companyId: latestSession.companyId,
-        title: 'Recordatorio de tu Plan de Acción',
-        message: `${currentUser.name}, tienes programada tu acción: "${plan.what}". Recuerda cuidar: ${plan.careReminders}`,
-        type: 'action_reminder',
-        timestamp: now,
-        read: false,
-        emailSimulated: {
-          to: currentUser.email,
-          subject: `Lidacta: Recordatorio de tu plan de acción`,
-          bodyText: `Hola ${currentUser.name},\n\nTe recordamos tu compromiso de liderazgo:\n• Acción: ${plan.what}\n• Momento: ${plan.when}\n• Con quién: ${plan.withWhom}\n• Qué vas a cuidar: ${plan.careReminders}\n\nEn cuanto la lleves a cabo, regresa a Lidacta para registrar qué ocurrió en la Etapa 6.\n\n¡Desarrollo de liderazgo en acción!`,
-        },
-      };
+      if (!res.success || !res.data?.mentorship) {
+        const errorMsg =
+          res.message || 'No se pudo guardar el Plan de Acción en PostgreSQL.';
+        setMentorshipsError(errorMsg);
+        showToast(errorMsg, 'error');
+        return false;
+      }
 
-      setNotifications((prev) => [reminderNotif, ...prev]);
+      const saved = res.data.mentorship;
+      applyServerMentorshipToState(saved);
+
+      // Create action reminder notification for leader (only for real sessions)
+      if (!saved.isTestSession) {
+        syncStage5TrackerSnapshot(saved, {
+          currentStage: Math.max(5, saved.currentStage) as StageNumber,
+          actionPlan: saved.actionPlan || updatedPlan,
+          stage5EnteredAt: stage5Time,
+          lastActiveAt: saved.lastActiveAt,
+          actionPlanCompleted: Boolean(updatedPlan.isCompleted),
+          actionPlanCompletedAt: updatedPlan.isCompleted
+            ? updatedPlan.completedAt || now
+            : null,
+        });
+
+        const reminderNotif: NotificationItem = {
+          id: `notif_${Date.now()}_reminder`,
+          recipientRole: 'leader',
+          recipientUserId: saved.leaderId,
+          companyId: saved.companyId,
+          title: 'Recordatorio de tu Plan de Acción',
+          message: `${currentUser.name}, tienes programada tu acción: "${plan.what}". Recuerda cuidar: ${plan.careReminders}`,
+          type: 'action_reminder',
+          timestamp: now,
+          read: false,
+          emailSimulated: {
+            to: currentUser.email,
+            subject: `Lidacta: Recordatorio de tu plan de acción`,
+            bodyText: `Hola ${currentUser.name},\n\nTe recordamos tu compromiso de liderazgo:\n• Acción: ${plan.what}\n• Momento: ${plan.when}\n• Con quién: ${plan.withWhom}\n• Qué vas a cuidar: ${plan.careReminders}\n\nEn cuanto la lleves a cabo, regresa a Lidacta para registrar qué ocurrió en la Etapa 6.\n\n¡Desarrollo de liderazgo en acción!`,
+          },
+        };
+
+        setNotifications((prev) => [reminderNotif, ...prev]);
+      }
+
+      return true;
+    } finally {
+      inFlightMentorshipMutationsRef.current.delete(mutationKey);
     }
-    return true;
   };
 
   /**
@@ -4716,36 +5239,67 @@ El Equipo de Lidacta`;
 
   const markActionCompleted = () => {
     if (!activeMentorship || !activeMentorship.actionPlan) return;
+    const authGuard = assertAuthenticatedMentorshipWriter();
+    if (!authGuard.allowed) {
+      showToast(authGuard.message || 'No autorizado para marcar la acción como completada.', 'error');
+      return;
+    }
     const latestSession =
       mentorshipsRef.current.find((m) => m.id === activeMentorship.id) || activeMentorship;
     if (!latestSession.actionPlan) return;
+    const mutationKey = `action_complete:${latestSession.id}`;
+    if (inFlightMentorshipMutationsRef.current.has(mutationKey)) return;
+    inFlightMentorshipMutationsRef.current.add(mutationKey);
+
     const now = new Date().toISOString();
     const updatedCompletedPlan: MentorshipActionPlan = {
       ...latestSession.actionPlan,
       isCompleted: true,
       completedAt: now,
     };
-    commitMentorships((prev) =>
-      prev.map((m) =>
-        m.id === latestSession.id
-          ? {
-              ...m,
-              actionPlan: updatedCompletedPlan,
-              lastActiveAt: now,
-            }
-          : m
-      )
-    );
-    syncStage5TrackerSnapshot(latestSession, {
-      actionPlan: updatedCompletedPlan,
-      lastActiveAt: now,
-      actionPlanCompleted: true,
-      actionPlanCompletedAt: now,
-    });
+
+    void mentorshipService
+      .updateMentorship({
+        mentorshipId: latestSession.id,
+        expectedVersion: getMentorshipVersion(latestSession),
+        actionPlan: updatedCompletedPlan,
+        actionPlanCompleted: true,
+        actionPlanCompletedAt: now,
+        lastActiveAt: now,
+        csrfToken: authGuard.csrfToken,
+      })
+      .then((res) => {
+        if (!res.success || !res.data?.mentorship) {
+          const errorMsg =
+            res.message || 'No se pudo confirmar la finalización del Plan de Acción en PostgreSQL.';
+          setMentorshipsError(errorMsg);
+          showToast(errorMsg, 'error');
+          return;
+        }
+        const saved = res.data.mentorship;
+        applyServerMentorshipToState(saved);
+        if (!saved.isTestSession) {
+          syncStage5TrackerSnapshot(saved, {
+            actionPlan: saved.actionPlan || updatedCompletedPlan,
+            lastActiveAt: saved.lastActiveAt,
+            actionPlanCompleted: true,
+            actionPlanCompletedAt: now,
+          });
+        }
+      })
+      .finally(() => {
+        inFlightMentorshipMutationsRef.current.delete(mutationKey);
+      });
   };
 
   const respondStage6ExecutionCheck = async (executed: boolean) => {
     if (!activeMentorship) return;
+
+    const authGuard = assertAuthenticatedMentorshipWriter();
+    if (!authGuard.allowed) {
+      showToast(authGuard.message || 'No autorizado para responder la Etapa 6.', 'error');
+      return;
+    }
 
     const currentCaseId = activeMentorship.id;
     const targetSession =
@@ -4795,40 +5349,6 @@ El Equipo de Lidacta`;
           }
       : undefined;
 
-    commitMentorships((prev) =>
-      prev.map((m) =>
-        m.id === currentCaseId
-          ? {
-              ...m,
-              actionPlanExecutionStatus: executionStatus,
-              stage6ExecutionVerified: true,
-              actionPlan: updatedActionPlan || m.actionPlan,
-              messages: [...m.messages, leaderMsg],
-              lastActiveAt: now,
-            }
-          : m
-      )
-    );
-
-    if (!targetSession.isTestSession) {
-      syncStage5TrackerSnapshot(targetSession, {
-        currentStage: Math.max(6, targetSession.currentStage) as StageNumber,
-        actionPlan: updatedActionPlan || targetSession.actionPlan,
-        lastActiveAt: now,
-        actionPlanCompleted: executed ? true : Boolean(targetSession.actionPlan?.isCompleted),
-        actionPlanCompletedAt: executed
-          ? updatedActionPlan?.completedAt || now
-          : null,
-        completedStage5At:
-          targetSession.stageHistory?.find((h) => h.stage === 6)?.enteredAt || now,
-      });
-    }
-
-    const company = buildSafeMentorCompanyContext({
-      companyId: targetSession.companyId,
-      companyName: targetSession.companyName,
-      companies,
-    });
     setCaseSending(currentCaseId, true);
     setIsSendingMessage(true);
 
@@ -4845,8 +5365,61 @@ El Equipo de Lidacta`;
     };
 
     try {
+      const persistLeaderRes = await mentorshipService.updateMentorship({
+        mentorshipId: currentCaseId,
+        expectedVersion: getMentorshipVersion(targetSession),
+        actionPlanExecutionStatus: executionStatus,
+        stage6ExecutionVerified: true,
+        ...(updatedActionPlan
+          ? {
+              actionPlan: updatedActionPlan,
+              actionPlanCompleted: Boolean(updatedActionPlan.isCompleted),
+              actionPlanCompletedAt: updatedActionPlan.isCompleted
+                ? updatedActionPlan.completedAt || now
+                : null,
+            }
+          : {}),
+        messagesToAppend: [leaderMsg],
+        lastActiveAt: now,
+        csrfToken: authGuard.csrfToken,
+      });
+
+      if (!persistLeaderRes.success || !persistLeaderRes.data?.mentorship) {
+        const errorMsg =
+          persistLeaderRes.message ||
+          'No se pudo guardar tu respuesta de Etapa 6 en PostgreSQL.';
+        setMentorshipsError(errorMsg);
+        showToast(errorMsg, 'error');
+        return;
+      }
+
+      const confirmedAfterLeader = persistLeaderRes.data.mentorship;
+      applyServerMentorshipToState(confirmedAfterLeader);
+
+      if (!confirmedAfterLeader.isTestSession) {
+        syncStage5TrackerSnapshot(confirmedAfterLeader, {
+          currentStage: Math.max(6, confirmedAfterLeader.currentStage) as StageNumber,
+          actionPlan: confirmedAfterLeader.actionPlan || updatedActionPlan,
+          lastActiveAt: confirmedAfterLeader.lastActiveAt,
+          actionPlanCompleted: executed
+            ? true
+            : Boolean(confirmedAfterLeader.actionPlan?.isCompleted),
+          actionPlanCompletedAt: executed
+            ? confirmedAfterLeader.actionPlan?.completedAt || now
+            : null,
+          completedStage5At:
+            confirmedAfterLeader.stageHistory?.find((h) => h.stage === 6)?.enteredAt || now,
+        });
+      }
+
+      const company = buildSafeMentorCompanyContext({
+        companyId: confirmedAfterLeader.companyId,
+        companyName: confirmedAfterLeader.companyName,
+        companies,
+      });
+
       const response = await postMentorRespondRequest({
-        csrfToken: csrfTokenRef.current || readCsrfCookie(),
+        csrfToken: authGuard.csrfToken,
         payload: {
           caseId: currentCaseId,
           mentorshipId: currentCaseId,
@@ -4883,49 +5456,75 @@ El Equipo de Lidacta`;
       const replyText = isValidMentorApiResponse(response, data, resolvedReply)
         ? resolvedReply
         : buildFallbackReplyText();
+      const replyTs = new Date().toISOString();
       const lidactaMsg = {
         id: `msg_${Date.now()}_lid`,
         caseId: currentCaseId,
         mentorshipId: currentCaseId,
         sender: 'lidacta' as const,
         text: replyText,
-        timestamp: new Date().toISOString(),
+        timestamp: replyTs,
         stage: 6 as StageNumber,
       };
 
-      commitMentorships((prev) =>
-        prev.map((m) =>
-          m.id === currentCaseId
-            ? {
-                ...m,
-                messages: [...m.messages, lidactaMsg],
-                lastActiveAt: new Date().toISOString(),
-              }
-            : m
-        )
-      );
+      const appendReplyRes = await mentorshipService.appendMessages({
+        mentorshipId: currentCaseId,
+        messages: [lidactaMsg],
+        expectedVersion: getMentorshipVersion(confirmedAfterLeader),
+        lastActiveAt: replyTs,
+        csrfToken: authGuard.csrfToken,
+      });
+
+      if (appendReplyRes.success && appendReplyRes.data) {
+        applyServerMessagesToState(
+          currentCaseId,
+          appendReplyRes.data.version,
+          appendReplyRes.data.allMessages,
+          replyTs
+        );
+      } else {
+        const errorMsg =
+          appendReplyRes.message ||
+          'Tu respuesta quedó guardada, pero no se pudo confirmar el mensaje de seguimiento.';
+        setMentorshipsError(errorMsg);
+        showToast(errorMsg, 'error');
+      }
     } catch (err) {
       console.error('Error in Stage 6 execution check response:', err);
+      const latestAfterLeader = mentorshipsRef.current.find((m) => m.id === currentCaseId);
+      const fallbackTs = new Date().toISOString();
       const fallbackMsg = {
         id: `msg_${Date.now()}_lid`,
         caseId: currentCaseId,
         mentorshipId: currentCaseId,
         sender: 'lidacta' as const,
         text: buildFallbackReplyText(),
-        timestamp: new Date().toISOString(),
+        timestamp: fallbackTs,
         stage: 6 as StageNumber,
       };
-      commitMentorships((prev) =>
-        prev.map((m) =>
-          m.id === currentCaseId
-            ? {
-                ...m,
-                messages: [...m.messages, fallbackMsg],
-                lastActiveAt: new Date().toISOString(),
-              }
-            : m
-        )
-      );
+      if (latestAfterLeader) {
+        const appendFallbackRes = await mentorshipService.appendMessages({
+          mentorshipId: currentCaseId,
+          messages: [fallbackMsg],
+          expectedVersion: getMentorshipVersion(latestAfterLeader),
+          lastActiveAt: fallbackTs,
+          csrfToken: authGuard.csrfToken,
+        });
+        if (appendFallbackRes.success && appendFallbackRes.data) {
+          applyServerMessagesToState(
+            currentCaseId,
+            appendFallbackRes.data.version,
+            appendFallbackRes.data.allMessages,
+            fallbackTs
+          );
+        } else {
+          showToast(
+            appendFallbackRes.message ||
+              'No se pudo guardar el mensaje de seguimiento en el servidor.',
+            'error'
+          );
+        }
+      }
     } finally {
       setIsSendingMessage(false);
       releaseCaseOperationLock(activeCaseOperationsRef.current, currentCaseId);
@@ -4935,6 +5534,17 @@ El Equipo de Lidacta`;
 
   const saveLearnings = (learnings: NonNullable<MentorshipSession['learnings']>) => {
     if (!activeMentorship) return;
+    const authGuard = assertAuthenticatedMentorshipWriter();
+    if (!authGuard.allowed) {
+      showToast(authGuard.message || 'No autorizado para guardar aprendizajes.', 'error');
+      return;
+    }
+    const latestSession =
+      mentorshipsRef.current.find((m) => m.id === activeMentorship.id) || activeMentorship;
+    const mutationKey = `learnings:${latestSession.id}`;
+    if (inFlightMentorshipMutationsRef.current.has(mutationKey)) return;
+    inFlightMentorshipMutationsRef.current.add(mutationKey);
+
     const reflectionText = (
       learnings.sharedReflectionToHR ?? learnings.sharedLearningWithHR ?? ''
     ).trim();
@@ -4943,19 +5553,29 @@ El Equipo de Lidacta`;
       sharedLearningWithHR: reflectionText,
       sharedReflectionToHR: reflectionText,
     };
-    setMentorships((prev) =>
-      prev.map((m) =>
-        m.id === activeMentorship.id
-          ? {
-              ...m,
-              learnings: updatedLearnings,
-              sharedReflectionToHR: reflectionText,
-              sharedLearningWithHR: reflectionText,
-              lastActiveAt: new Date().toISOString(),
-            }
-          : m
-      )
-    );
+    const now = new Date().toISOString();
+
+    void mentorshipService
+      .updateMentorship({
+        mentorshipId: latestSession.id,
+        expectedVersion: getMentorshipVersion(latestSession),
+        learnings: updatedLearnings,
+        lastActiveAt: now,
+        csrfToken: authGuard.csrfToken,
+      })
+      .then((res) => {
+        if (!res.success || !res.data?.mentorship) {
+          const errorMsg =
+            res.message || 'No se pudieron guardar los aprendizajes en PostgreSQL.';
+          setMentorshipsError(errorMsg);
+          showToast(errorMsg, 'error');
+          return;
+        }
+        applyServerMentorshipToState(res.data.mentorship);
+      })
+      .finally(() => {
+        inFlightMentorshipMutationsRef.current.delete(mutationKey);
+      });
   };
 
   const updateCompanyContext = async (
@@ -6036,6 +6656,10 @@ El Equipo de Lidacta`;
         companies,
         mentorships,
         activeMentorship,
+        isLoadingMentorships,
+        mentorshipsError,
+        mentorshipsSource,
+        refreshMentorships,
         notifications,
         unreadNotificationsCount,
         isSendingMessage,

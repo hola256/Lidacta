@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
+import crypto from 'node:crypto';
 import respondHandler, {
   detectStage6ExecutionCorrection as detectCorrectionApi,
   generateContextualCoachReply,
 } from '../api/mentor/respond';
+import { CSRF_COOKIE_NAME, SESSION_COOKIE_NAME } from '../api/_db/auth';
+import type { DbQueryExecutor, DbQueryResult } from '../api/_db/postgres';
 import {
   buildStage7FinalFeedbackReport,
   detectStage6ExecutionCorrection as detectCorrectionClient,
@@ -183,7 +186,61 @@ async function invokeProdRespond(
 
   try {
     const res = createMockRes();
-    await respondHandler({ method: 'POST', body: reqBody }, res);
+    const now = new Date('2026-10-15T12:00:00.000Z');
+    const sessionToken = 'f1_stage6_leader_session_tok';
+    const csrfToken = 'f1_stage6_leader_csrf_tok';
+    const tokenHash = crypto.createHash('sha256').update(sessionToken).digest('hex');
+
+    const mockAuthDb: DbQueryExecutor = {
+      async query<T extends Record<string, unknown> = Record<string, unknown>>(
+        text: string,
+        params: unknown[] = []
+      ): Promise<DbQueryResult<T>> {
+        if (text.includes('FROM auth_sessions s') && String(params[0] || '') === tokenHash) {
+          return {
+            rows: [
+              {
+                session_id: 'sid_f1_leader',
+                user_id: mockLeader.id,
+                company_id: mockLeader.companyId,
+                expires_at: new Date(now.getTime() + 7 * 86400 * 1000).toISOString(),
+                absolute_expires_at: new Date(now.getTime() + 30 * 86400 * 1000).toISOString(),
+                revoked_at: null,
+                last_seen_at: now.toISOString(),
+                role: mockLeader.role,
+                email: mockLeader.email,
+                name: mockLeader.name,
+                account_classification: 'production',
+                user_status: 'active',
+                company_status: 'active',
+              } as unknown as T,
+            ],
+            rowCount: 1,
+          };
+        }
+        if (text.includes('UPDATE auth_sessions')) {
+          return { rows: [], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+    };
+
+    const req = {
+      method: 'POST',
+      headers: {
+        cookie: `${SESSION_COOKIE_NAME}=${sessionToken}; ${CSRF_COOKIE_NAME}=${csrfToken}`,
+        'x-csrf-token': csrfToken,
+        origin: 'https://staging.lidacta.test',
+        host: 'staging.lidacta.test',
+      },
+      body: reqBody,
+    };
+
+    await respondHandler(req, res, {
+      dbOverride: mockAuthDb,
+      env: { ...process.env, APP_ORIGIN: 'https://staging.lidacta.test' },
+      now,
+    });
     return res;
   } finally {
     globalThis.fetch = originalFetch;
@@ -365,7 +422,7 @@ describe('Frente 1 — Etapa 6: Reconocimiento del estado real del compromiso de
     );
     assert.match(
       contextSrc,
-      /reconcileStage6ExecutionState\(m,\s*'not_executed'\)/,
+      /reconcileStage6ExecutionState\((?:m|liveBeforeReply),\s*'not_executed'\)/,
       'LidactaContext debe reconciliar el estado vivo de la sesión al recibir la corrección'
     );
 

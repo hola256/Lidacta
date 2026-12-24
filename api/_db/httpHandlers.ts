@@ -73,6 +73,16 @@ import {
   verifyCronSecretAuthorization,
   type Stage5EmailSenderClient,
 } from './stage5Followups.js';
+import {
+  appendMentorshipMessagesTx,
+  createMentorshipTx,
+  deleteQaMentorshipTx,
+  getMentorshipByIdTx,
+  listMentorshipsForActorTx,
+  MentorshipValidationError,
+  migrateLocalMentorshipTx,
+  updateMentorshipTx,
+} from './mentorships.js';
 import type {
   DbPersonalConsentRecord,
   DbQueryExecutor,
@@ -295,7 +305,8 @@ function sendErrorResponse(res: HttpHandlerResponse, error: unknown): void {
     error instanceof PasswordPolicyError ||
     error instanceof DatabaseUnavailableError ||
     error instanceof Stage5CronAuthError ||
-    error instanceof Stage5ValidationError
+    error instanceof Stage5ValidationError ||
+    error instanceof MentorshipValidationError
   ) {
     const payload: Record<string, unknown> = {
       success: false,
@@ -304,6 +315,9 @@ function sendErrorResponse(res: HttpHandlerResponse, error: unknown): void {
     };
     if (error instanceof ConsentPolicyError && error.authoritativeState) {
       payload.authoritativeState = error.authoritativeState;
+    }
+    if (error instanceof MentorshipValidationError && error.details) {
+      payload.details = error.details;
     }
     if (error instanceof AuthPolicyError && error.retryAfterSeconds) {
       res.setHeader('Retry-After', String(error.retryAfterSeconds));
@@ -1410,6 +1424,374 @@ export async function handleV2Stage5Followups(
       message: 'Acción no válida para stage5-followups (usa "sync" o "run").',
     });
   } catch (error) {
+    sendErrorResponse(res, error);
+  }
+}
+
+function sendMigrateLocalErrorResponse(
+  res: HttpHandlerResponse,
+  error: unknown
+): void {
+  if (error instanceof MentorshipValidationError || error instanceof Stage5ValidationError) {
+    const outcome =
+      error.code === 'MIGRATION_DATA_DIVERGENCE'
+        ? 'conflict_divergence'
+        : 'rejected_validation';
+    res.status(error.statusCode).json({
+      success: false,
+      outcome,
+      error: error.code,
+      message: error.message,
+      ...(error instanceof MentorshipValidationError && error.details
+        ? { details: error.details }
+        : {}),
+    });
+    return;
+  }
+
+  if (error instanceof AuthPolicyError) {
+    if (error.retryAfterSeconds) {
+      res.setHeader('Retry-After', String(error.retryAfterSeconds));
+    }
+    res.status(error.statusCode).json({
+      success: false,
+      outcome: 'rejected_forbidden',
+      error: error.code,
+      message: error.message,
+    });
+    return;
+  }
+
+  if (error instanceof RbacPolicyError) {
+    const outcome =
+      error.statusCode === 403 ? 'rejected_forbidden' : 'rejected_validation';
+    res.status(error.statusCode).json({
+      success: false,
+      outcome,
+      error: error.code,
+      message: error.message,
+    });
+    return;
+  }
+
+  if (error instanceof DatabaseUnavailableError) {
+    res.status(error.statusCode).json({
+      success: false,
+      outcome: 'persistence_error',
+      error: error.code,
+      message: error.message,
+    });
+    return;
+  }
+
+  res.status(500).json({
+    success: false,
+    outcome: 'persistence_error',
+    error: 'INTERNAL_SERVER_ERROR',
+    message: 'Error de persistencia al migrar la mentoría local.',
+  });
+}
+
+export async function handleV2Mentorships(
+  req: HttpHandlerRequest,
+  res: HttpHandlerResponse,
+  dbOverride?: DbQueryExecutor,
+  now: Date = new Date(),
+  options?: {
+    env?: NodeJS.ProcessEnv;
+  }
+): Promise<void> {
+  applySafeCorsHeaders(req, res, 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+
+  const body = parseJsonBody(req.body);
+  const action =
+    getQueryParam(req, 'action')?.trim() ||
+    (typeof body.action === 'string' && body.action.trim()) ||
+    '';
+  const env = options?.env ?? process.env;
+
+  try {
+    if (req.method === 'GET') {
+      const mentorshipId =
+        getQueryParam(req, 'id')?.trim() ||
+        getQueryParam(req, 'mentorshipId')?.trim();
+      const requestedCompanyId = getQueryParam(req, 'companyId');
+      const requestedLeaderId = getQueryParam(req, 'leaderId');
+      const status = getQueryParam(req, 'status');
+      const includeMessagesParam = getQueryParam(req, 'includeMessages');
+      const includeMessages =
+        includeMessagesParam === undefined
+          ? true
+          : includeMessagesParam !== 'false' && includeMessagesParam !== '0';
+
+      if (mentorshipId) {
+        const mentorship = await withSupabaseTransaction(
+          async (tx) => {
+            const { session } = await authenticateFromRequestTx(tx, req, now);
+            return getMentorshipByIdTx(tx, {
+              actor: session.actor,
+              mentorshipId,
+              requestedCompanyId,
+              includeMessages,
+            });
+          },
+          dbOverride,
+          env
+        );
+
+        res.status(200).json({ success: true, mentorship });
+        return;
+      }
+
+      const mentorships = await withSupabaseTransaction(
+        async (tx) => {
+          const { session } = await authenticateFromRequestTx(tx, req, now);
+          return listMentorshipsForActorTx(tx, {
+            actor: session.actor,
+            requestedCompanyId,
+            requestedLeaderId,
+            status,
+            includeMessages,
+          });
+        },
+        dbOverride,
+        env
+      );
+
+      res.status(200).json({ success: true, mentorships });
+      return;
+    }
+
+    if (req.method === 'POST') {
+      verifyCsrfProtection(req, env);
+
+      if (action === 'migrate_local') {
+        const candidatePayload =
+          body.mentorship &&
+          typeof body.mentorship === 'object' &&
+          !Array.isArray(body.mentorship)
+            ? (body.mentorship as Record<string, unknown>)
+            : body.session &&
+                typeof body.session === 'object' &&
+                !Array.isArray(body.session)
+              ? (body.session as Record<string, unknown>)
+              : body;
+
+        const result = await withSupabaseTransaction(
+          async (tx) => {
+            const { session } = await authenticateFromRequestTx(tx, req, now);
+            return migrateLocalMentorshipTx(tx, {
+              actor: session.actor,
+              rawMentorship: candidatePayload,
+              env,
+              now,
+            });
+          },
+          dbOverride,
+          env
+        );
+
+        res.status(result.outcome === 'migrated' ? 201 : 200).json({
+          success: true,
+          ...result,
+        });
+        return;
+      }
+
+      if (action === 'append_messages' || action === 'messages') {
+        const mentorshipId =
+          getQueryParam(req, 'id')?.trim() ||
+          getQueryParam(req, 'mentorshipId')?.trim() ||
+          (typeof body.mentorshipId === 'string'
+            ? body.mentorshipId.trim()
+            : typeof body.id === 'string'
+              ? body.id.trim()
+              : '');
+
+        const result = await withSupabaseTransaction(
+          async (tx) => {
+            const { session } = await authenticateFromRequestTx(tx, req, now);
+            return appendMentorshipMessagesTx(tx, {
+              actor: session.actor,
+              mentorshipId,
+              messages: body.messages,
+              expectedVersion: body.expectedVersion,
+              lastActiveAt: body.lastActiveAt,
+              now,
+            });
+          },
+          dbOverride,
+          env
+        );
+
+        res.status(200).json({ success: true, ...result });
+        return;
+      }
+
+      if (action === 'transition_stage') {
+        const mentorshipId =
+          getQueryParam(req, 'id')?.trim() ||
+          getQueryParam(req, 'mentorshipId')?.trim() ||
+          (typeof body.mentorshipId === 'string'
+            ? body.mentorshipId.trim()
+            : typeof body.id === 'string'
+              ? body.id.trim()
+              : '');
+
+        const mentorship = await withSupabaseTransaction(
+          async (tx) => {
+            const { session } = await authenticateFromRequestTx(tx, req, now);
+            return updateMentorshipTx(tx, {
+              actor: session.actor,
+              mentorshipId,
+              rawBody: body,
+              env,
+              now,
+            });
+          },
+          dbOverride,
+          env
+        );
+
+        res.status(200).json({ success: true, mentorship });
+        return;
+      }
+
+      if (!action || action === 'create') {
+        const mentorship = await withSupabaseTransaction(
+          async (tx) => {
+            const { session } = await authenticateFromRequestTx(tx, req, now);
+            return createMentorshipTx(tx, {
+              actor: session.actor,
+              rawBody: body,
+              env,
+              now,
+            });
+          },
+          dbOverride,
+          env
+        );
+
+        res.status(201).json({ success: true, mentorship });
+        return;
+      }
+
+      res.status(400).json({
+        success: false,
+        error: 'UNSUPPORTED_MENTORSHIP_ACTION',
+        message: 'Acción no válida para /api/v2/mentorships.',
+      });
+      return;
+    }
+
+    if (req.method === 'PATCH' || req.method === 'PUT') {
+      verifyCsrfProtection(req, env);
+
+      const mentorshipId =
+        getQueryParam(req, 'id')?.trim() ||
+        getQueryParam(req, 'mentorshipId')?.trim() ||
+        (typeof body.mentorshipId === 'string'
+          ? body.mentorshipId.trim()
+          : typeof body.id === 'string'
+            ? body.id.trim()
+            : '');
+
+      if (action === 'append_messages' || action === 'messages') {
+        const result = await withSupabaseTransaction(
+          async (tx) => {
+            const { session } = await authenticateFromRequestTx(tx, req, now);
+            return appendMentorshipMessagesTx(tx, {
+              actor: session.actor,
+              mentorshipId,
+              messages: body.messages,
+              expectedVersion: body.expectedVersion,
+              lastActiveAt: body.lastActiveAt,
+              now,
+            });
+          },
+          dbOverride,
+          env
+        );
+
+        res.status(200).json({ success: true, ...result });
+        return;
+      }
+
+      const mentorship = await withSupabaseTransaction(
+        async (tx) => {
+          const { session } = await authenticateFromRequestTx(tx, req, now);
+          return updateMentorshipTx(tx, {
+            actor: session.actor,
+            mentorshipId,
+            rawBody: body,
+            env,
+            now,
+          });
+        },
+        dbOverride,
+        env
+      );
+
+      res.status(200).json({ success: true, mentorship });
+      return;
+    }
+
+    if (req.method === 'DELETE') {
+      verifyCsrfProtection(req, env);
+
+      const scope =
+        getQueryParam(req, 'scope')?.trim() ||
+        (typeof body.scope === 'string' ? body.scope.trim() : '');
+      const allFlag = getQueryParam(req, 'all') ?? body.all;
+      if (scope || allFlag === true || allFlag === 'true') {
+        res.status(400).json({
+          success: false,
+          error: 'BULK_DELETE_NOT_ALLOWED',
+          message:
+            'Solo se permite la eliminación individual de sesiones QA mediante su identificador.',
+        });
+        return;
+      }
+
+      const mentorshipId =
+        getQueryParam(req, 'id')?.trim() ||
+        getQueryParam(req, 'mentorshipId')?.trim() ||
+        (typeof body.mentorshipId === 'string'
+          ? body.mentorshipId.trim()
+          : typeof body.id === 'string'
+            ? body.id.trim()
+            : '');
+      const requestedCompanyId =
+        getQueryParam(req, 'companyId') ??
+        (typeof body.companyId === 'string' ? body.companyId : undefined);
+
+      const result = await withSupabaseTransaction(
+        async (tx) => {
+          const { session } = await authenticateFromRequestTx(tx, req, now);
+          return deleteQaMentorshipTx(tx, {
+            actor: session.actor,
+            mentorshipId,
+            requestedCompanyId,
+          });
+        },
+        dbOverride,
+        env
+      );
+
+      res.status(200).json({ success: true, ...result });
+      return;
+    }
+
+    res.status(405).json({ success: false, error: 'METHOD_NOT_ALLOWED' });
+  } catch (error) {
+    if (req.method === 'POST' && action === 'migrate_local') {
+      sendMigrateLocalErrorResponse(res, error);
+      return;
+    }
     sendErrorResponse(res, error);
   }
 }

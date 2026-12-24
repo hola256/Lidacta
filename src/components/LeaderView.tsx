@@ -276,7 +276,7 @@ export interface ExecuteActionPlanToStage6Params {
   isCommitmentConfirmed: boolean;
   isAdvancingStage: boolean;
   isSendingMessage: boolean;
-  saveActionPlan: () => boolean;
+  saveActionPlan: () => boolean | Promise<boolean>;
   advanceToStage6: () => Promise<boolean>;
   showToast: (message: string, type?: 'success' | 'info' | 'warning' | 'error') => void;
   onTransitionConfirmed?: () => void;
@@ -310,7 +310,7 @@ export async function executeActionPlanAndAdvanceToStage6({
     return false;
   }
 
-  const saved = saveActionPlan();
+  const saved = await saveActionPlan();
   if (!saved) {
     showToast('No se pudo guardar el Plan de Acción. Intenta nuevamente antes de avanzar.', 'error');
     return false;
@@ -899,8 +899,8 @@ export const LeaderView: React.FC = () => {
     return getSharedStageTriggerQuestion(st, mentorship, currentUser?.name);
   };
 
-  const handleSaveActionPlan = (silent: boolean = false): boolean => {
-    if (!activeMentorship) return false;
+  const handleSaveActionPlan = async (silent: boolean = false): Promise<boolean> => {
+    if (!activeMentorship || isSavingActionPlan) return false;
     setIsSavingActionPlan(true);
 
     try {
@@ -918,11 +918,8 @@ export const LeaderView: React.FC = () => {
         isCompleted: activeMentorship.actionPlan?.isCompleted || false,
       };
 
-      const saved = updateActionPlan(plan);
+      const saved = await updateActionPlan(plan);
       if (!saved) {
-        if (!silent) {
-          showToast('No se pudo guardar el Plan de Acción. Intenta nuevamente.', 'error');
-        }
         return false;
       }
 
@@ -2639,11 +2636,17 @@ export const LeaderView: React.FC = () => {
                                   <input
                                     type="checkbox"
                                     checked={actionShareWithHR}
-                                    onChange={(e) => {
+                                    onChange={async (e) => {
                                       const checked = e.target.checked;
-                                      setActionShareWithHR(checked);
-                                      if (activeMentorship) {
-                                        updateActionPlan({
+                                      const previous = actionShareWithHR;
+                                      if (!activeMentorship) {
+                                        setActionShareWithHR(checked);
+                                        return;
+                                      }
+                                      if (isSavingActionPlan) return;
+                                      setIsSavingActionPlan(true);
+                                      try {
+                                        const saved = await updateActionPlan({
                                           what: actionWhat.trim(),
                                           when: actionWhen.trim(),
                                           withWhom: actionWithWhom.trim(),
@@ -2654,6 +2657,9 @@ export const LeaderView: React.FC = () => {
                                           actionPlanShared: checked,
                                           isCompleted: activeMentorship.actionPlan?.isCompleted || false,
                                         });
+                                        setActionShareWithHR(saved ? checked : previous);
+                                      } finally {
+                                        setIsSavingActionPlan(false);
                                       }
                                     }}
                                     className="mt-0.5 w-4 h-4 rounded text-[#BF3A1B] border-[#493447]/30 focus:ring-[#BF3A1B] cursor-pointer shrink-0 accent-[#BF3A1B]"
@@ -2696,11 +2702,17 @@ export const LeaderView: React.FC = () => {
                                       <input
                                         type="checkbox"
                                         checked={isCommitmentConfirmed}
-                                        onChange={(e) => {
+                                        onChange={async (e) => {
                                           const confirmed = e.target.checked;
-                                          setIsCommitmentConfirmed(confirmed);
-                                          if (activeMentorship && activeMentorship.actionPlan) {
-                                            updateActionPlan({
+                                          const previous = isCommitmentConfirmed;
+                                          if (!activeMentorship || !activeMentorship.actionPlan) {
+                                            setIsCommitmentConfirmed(confirmed);
+                                            return;
+                                          }
+                                          if (isSavingActionPlan) return;
+                                          setIsSavingActionPlan(true);
+                                          try {
+                                            const saved = await updateActionPlan({
                                               ...activeMentorship.actionPlan,
                                               what: actionWhat.trim(),
                                               when: actionWhen.trim(),
@@ -2709,6 +2721,9 @@ export const LeaderView: React.FC = () => {
                                               careReminders: actionCare.trim(),
                                               isCommitmentConfirmed: confirmed,
                                             });
+                                            setIsCommitmentConfirmed(saved ? confirmed : previous);
+                                          } finally {
+                                            setIsSavingActionPlan(false);
                                           }
                                         }}
                                         className="mt-0.5 w-4 h-4 rounded text-[#BF3A1B] border-[#493447]/30 focus:ring-[#BF3A1B] cursor-pointer shrink-0 accent-[#BF3A1B]"
