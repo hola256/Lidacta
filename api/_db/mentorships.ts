@@ -2229,6 +2229,119 @@ export async function createMentorshipTx(
           },
         ];
 
+  let initialIdentifiedSkills: string[] = [];
+  let initialChosenAlternative: string | null = null;
+  let initialActionPlan: Record<string, unknown> | null = null;
+  let initialActionPlanCompleted = false;
+  let initialActionPlanCompletedAt: string | null = null;
+  let initialActionPlanExecutionStatus: ActionPlanExecutionStatus | null = null;
+  let initialLearnings: Record<string, unknown> | null = null;
+  let initialSkillEntries: ValidatedSkillEntryInput[] = [];
+
+  if (isTestSession) {
+    initialIdentifiedSkills = parseStringArrayStrict(
+      body.identifiedSkills,
+      'identifiedSkills'
+    );
+    if (initialIdentifiedSkills.length > 50) {
+      throw new MentorshipValidationError(
+        400,
+        'INVALID_IDENTIFIED_SKILLS',
+        'El campo "identifiedSkills" no puede contener más de 50 elementos.'
+      );
+    }
+    for (let i = 0; i < initialIdentifiedSkills.length; i++) {
+      if (initialIdentifiedSkills[i].length > 200) {
+        throw new MentorshipValidationError(
+          400,
+          'INVALID_ARRAY_ITEM',
+          `El elemento ${i} de "identifiedSkills" excede el máximo de 200 caracteres.`,
+          { field: 'identifiedSkills', index: i }
+        );
+      }
+    }
+
+    if (body.chosenAlternative !== undefined && body.chosenAlternative !== null) {
+      if (typeof body.chosenAlternative !== 'string') {
+        throw new MentorshipValidationError(
+          400,
+          'INVALID_CHOSEN_ALTERNATIVE',
+          'El campo "chosenAlternative" debe ser texto.'
+        );
+      }
+      if (body.chosenAlternative.length > 2000) {
+        throw new MentorshipValidationError(
+          400,
+          'INVALID_CHOSEN_ALTERNATIVE',
+          'El campo "chosenAlternative" excede el máximo de 2000 caracteres.'
+        );
+      }
+      initialChosenAlternative = body.chosenAlternative.trim() || null;
+    }
+
+    initialActionPlan = parseNullableJsonObject(body.actionPlan, 'actionPlan');
+    if (
+      initialActionPlan &&
+      JSON.stringify(initialActionPlan).length > 65536
+    ) {
+      throw new MentorshipValidationError(
+        400,
+        'PAYLOAD_TOO_LARGE',
+        'El campo "actionPlan" excede el tamaño máximo permitido.'
+      );
+    }
+
+    const resolvedCompletion = resolveActionPlanCompletionState({
+      explicitCompleted: body.actionPlanCompleted,
+      actionPlan: initialActionPlan,
+      explicitCompletedAt: body.actionPlanCompletedAt,
+      fallbackCompleted: false,
+      fallbackCompletedAt: null,
+      requireCompletedAtWhenCompleted: false,
+      now,
+    });
+    initialActionPlanCompleted = resolvedCompletion.actionPlanCompleted;
+    initialActionPlanCompletedAt = resolvedCompletion.actionPlanCompletedAt;
+
+    if (
+      body.actionPlanExecutionStatus !== undefined &&
+      body.actionPlanExecutionStatus !== null
+    ) {
+      if (
+        typeof body.actionPlanExecutionStatus !== 'string' ||
+        !ALLOWED_EXECUTION_STATUSES.has(
+          body.actionPlanExecutionStatus as ActionPlanExecutionStatus
+        )
+      ) {
+        throw new MentorshipValidationError(
+          400,
+          'INVALID_EXECUTION_STATUS',
+          'El estado de ejecución del Plan de Acción es inválido.'
+        );
+      }
+      initialActionPlanExecutionStatus =
+        body.actionPlanExecutionStatus as ActionPlanExecutionStatus;
+    }
+
+    initialLearnings = parseNullableJsonObject(body.learnings, 'learnings');
+    if (initialLearnings && JSON.stringify(initialLearnings).length > 65536) {
+      throw new MentorshipValidationError(
+        400,
+        'PAYLOAD_TOO_LARGE',
+        'El campo "learnings" excede el tamaño máximo permitido.'
+      );
+    }
+
+    initialSkillEntries = validateSkillEntriesList(body.skillEntries, now);
+    if (initialSkillEntries.length > 50) {
+      throw new MentorshipValidationError(
+        400,
+        'INVALID_SKILL_ENTRIES',
+        'El campo "skillEntries" no puede contener más de 50 elementos.'
+      );
+    }
+  }
+
   const conflictCheck = await tx.query<{
     id: string;
     leader_id: string;
@@ -2267,6 +2380,9 @@ export async function createMentorshipTx(
        stage_ready_to_advance, status, origin_source,
        started_at, last_active_at, completed_at,
        is_test_session, test_scenario_label,
+       identified_skills, chosen_alternative, action_plan,
+       action_plan_completed, action_plan_completed_at,
+       action_plan_execution_status, learnings,
        version, created_at, updated_at
      ) VALUES (
        $1, $2, $3, $4, $5, $6,
@@ -2274,6 +2390,9 @@ export async function createMentorshipTx(
        $12, $13, 'v2_server',
        $14, $15, $16,
        $17, $18,
+       $20::jsonb, $21, $22::jsonb,
+       $23, $24,
+       $25, $26::jsonb,
        1, $19, $19
      )
      RETURNING *`,
@@ -2297,6 +2416,13 @@ export async function createMentorshipTx(
       isTestSession,
       testScenarioLabel,
       nowIso,
+      JSON.stringify(initialIdentifiedSkills),
+      initialChosenAlternative,
+      initialActionPlan ? JSON.stringify(initialActionPlan) : null,
+      initialActionPlanCompleted,
+      initialActionPlanCompleted ? initialActionPlanCompletedAt : null,
+      initialActionPlanExecutionStatus,
+      initialLearnings ? JSON.stringify(initialLearnings) : null,
     ]
   );
 
@@ -2307,6 +2433,15 @@ export async function createMentorshipTx(
     entries: stageHistory,
     now,
   });
+
+  if (initialSkillEntries.length > 0) {
+    await upsertSkillEntriesTx(tx, {
+      mentorshipId,
+      leaderId: owner.id,
+      companyId: owner.company_id,
+      entries: initialSkillEntries,
+    });
+  }
 
   if (initialMessages.length > 0) {
     await appendMessagesUnderParentLockTx(tx, {

@@ -140,6 +140,14 @@ export interface CreateMentorshipPayload {
   leaderArea?: string;
   isTestSession?: boolean;
   testScenarioLabel?: string;
+  identifiedSkills?: string[];
+  skillEntries?: LeadershipSkillEntry[];
+  chosenAlternative?: string | null;
+  actionPlan?: MentorshipActionPlan | null;
+  actionPlanCompleted?: boolean;
+  actionPlanCompletedAt?: string | null;
+  actionPlanExecutionStatus?: ActionPlanExecutionStatus | null;
+  learnings?: MentorshipLearnings | null;
   startedAt?: string;
   lastActiveAt?: string;
   completedAt?: string;
@@ -187,10 +195,10 @@ export interface UpdateMentorshipFields {
   learnings?: MentorshipLearnings | null;
   finalFeedbackReport?: FinalFeedbackReport | null;
   finalReportEmailSent?: boolean;
-  finalReportEmailSentAt?: string;
-  finalReportEmailId?: string;
+  finalReportEmailSentAt?: string | null;
+  finalReportEmailId?: string | null;
   finalReportEmailStatus?: 'sent' | 'failed' | 'simulated' | null;
-  finalReportEmailError?: string;
+  finalReportEmailError?: string | null;
   stageHistory?: StageHistoryItem[];
   messagesToAppend?: MentorshipMessage[];
   completedAt?: string;
@@ -810,6 +818,30 @@ export const mentorshipService = {
             isTestSession: true,
             ...(input.testScenarioLabel !== undefined
               ? { testScenarioLabel: input.testScenarioLabel }
+              : {}),
+            ...(input.identifiedSkills !== undefined
+              ? { identifiedSkills: input.identifiedSkills }
+              : {}),
+            ...(input.skillEntries !== undefined
+              ? { skillEntries: input.skillEntries }
+              : {}),
+            ...(input.chosenAlternative !== undefined
+              ? { chosenAlternative: input.chosenAlternative }
+              : {}),
+            ...(input.actionPlan !== undefined
+              ? { actionPlan: input.actionPlan }
+              : {}),
+            ...(input.actionPlanCompleted !== undefined
+              ? { actionPlanCompleted: input.actionPlanCompleted }
+              : {}),
+            ...(input.actionPlanCompletedAt !== undefined
+              ? { actionPlanCompletedAt: input.actionPlanCompletedAt }
+              : {}),
+            ...(input.actionPlanExecutionStatus !== undefined
+              ? { actionPlanExecutionStatus: input.actionPlanExecutionStatus }
+              : {}),
+            ...(input.learnings !== undefined
+              ? { learnings: input.learnings }
               : {}),
           }
         : {}),

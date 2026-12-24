@@ -664,22 +664,24 @@ class MentorshipPgSimulator {
               test_scenario_label: params[17] ? String(params[17]) : null,
               origin_source: 'v2_server',
               clarification_answers: [],
-              identified_skills: [],
+              identified_skills: params[19] ? JSON.parse(String(params[19])) : [],
               risks_and_impact: null,
               leader_contribution: null,
               detected_patterns: null,
               leader_alternatives: [],
               suggested_alternatives: [],
-              chosen_alternative: null,
+              chosen_alternative: params[20] ? String(params[20]) : null,
               wants_practice: null,
               practice_feedback: null,
               stage5_entered_at: null,
-              action_plan: null,
-              action_plan_completed: false,
-              action_plan_completed_at: null,
-              action_plan_execution_status: null,
+              action_plan: params[21] ? JSON.parse(String(params[21])) : null,
+              action_plan_completed: Boolean(params[22]),
+              action_plan_completed_at: params[23] ? String(params[23]) : null,
+              action_plan_execution_status:
+                (params[24] as SimMentorshipRow['action_plan_execution_status']) ??
+                null,
               stage6_execution_verified: false,
-              learnings: null,
+              learnings: params[25] ? JSON.parse(String(params[25])) : null,
               final_feedback_report: null,
               final_report_email_sent: false,
               final_report_email_sent_at: null,
@@ -4101,4 +4103,460 @@ test('E5: Dos solicitudes concurrentes migrate_local con el mismo ID y payload n
   assert.equal(db.stageHistory.size, 3);
   assert.equal(db.skills.size, 1);
 });
+
+// ============================================================================
+// GRUPO F: BLOQUE 2D — PERSISTENCIA INICIAL DE DATOS DE SESIONES QA EN POST
+// ============================================================================
+
+function buildFullQaFixturePayload(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'ment_qa_full_initial_2d',
+    title: 'Sesión QA Etapa 6 completa',
+    initialChallenge: 'Delegar aprobaciones sin frenar al equipo',
+    theme: 'Delegación y Autonomía',
+    priority: 'media',
+    currentStage: 6,
+    status: 'in_action',
+    isTestSession: true,
+    testScenarioLabel: 'Etapa 6 QA (Completa)',
+    startedAt: '2026-12-24T10:00:00.000Z',
+    lastActiveAt: '2026-12-24T10:30:00.000Z',
+    chosenAlternative: 'Acordar criterios explícitos y revisar por hitos semanales',
+    identifiedSkills: ['Delegación Efectiva', 'Escucha Activa'],
+    skillEntries: [
+      {
+        skill: 'Delegación Efectiva',
+        cluster: 'Gestión de Equipos',
+        status: 'vigente',
+        initialStage: 2,
+        lastUpdatedStage: 4,
+        evidenceHistory: [
+          { stage: 2, snippet: 'Centralizo decisiones operativas por urgencia.' },
+        ],
+        reconsiderationHistory: [],
+        createdAt: '2026-12-24T10:05:00.000Z',
+        updatedAt: '2026-12-24T10:20:00.000Z',
+      },
+    ],
+    actionPlan: {
+      what: 'Delegar seguimiento del tablero semanal',
+      isCompleted: true,
+      completedAt: '2026-12-24T10:25:00.000Z',
+    },
+    actionPlanCompleted: true,
+    actionPlanCompletedAt: '2026-12-24T10:25:00.000Z',
+    actionPlanExecutionStatus: 'pending_verification',
+    learnings: {
+      whatHappened: 'El equipo respondió con iniciativa propia.',
+      insights: 'Aclarar criterios antes de delegar reduce retrabajo.',
+      sharedReflectionToHR: 'La autonomía crece con expectativas explícitas.',
+    },
+    stageHistory: [
+      {
+        stage: 1,
+        stageName: 'Explorar',
+        enteredAt: '2026-12-24T10:00:00.000Z',
+        completedAt: '2026-12-24T10:10:00.000Z',
+      },
+      {
+        stage: 6,
+        stageName: 'Ejecución',
+        enteredAt: '2026-12-24T10:26:00.000Z',
+      },
+    ],
+    messages: [
+      {
+        id: 'qa_2d_msg_1',
+        sender: 'leader',
+        stage: 1,
+        text: 'Mensaje inicial QA',
+        timestamp: '2026-12-24T10:01:00.000Z',
+      },
+    ],
+    ...overrides,
+  };
+}
+
+test('F1: POST QA persiste y recupera atómicamente los 7 campos iniciales del fixture sin depender de PATCH', async () => {
+  const { db, executor, sessions, now } = setupEmpresa1QaFixture();
+  const payload = buildFullQaFixturePayload();
+
+  const createRes = createMockRes();
+  await handleV2Mentorships(
+    createReq({
+      method: 'POST',
+      url: '/api/v2/mentorships',
+      session: sessions.adminTania,
+      body: payload,
+    }),
+    createRes.res,
+    executor,
+    now
+  );
+
+  assert.equal(createRes.state.statusCode, 201);
+  const created = createRes.state.body.mentorship as {
+    id: string;
+    leaderId: string;
+    companyId: string;
+    isTestSession: boolean;
+    version: number;
+    chosenAlternative: string;
+    identifiedSkills: string[];
+    skillEntries: Array<{ skill: string; cluster: string }>;
+    actionPlan: { what: string; isCompleted: boolean };
+    actionPlanCompleted: boolean;
+    actionPlanCompletedAt: string;
+    actionPlanExecutionStatus: string;
+    learnings: { insights: string };
+  };
+  assert.equal(created.leaderId, 'user_admin_tania_staging');
+  assert.equal(created.companyId, 'company_empresa1_qa');
+  assert.equal(created.isTestSession, true);
+  assert.equal(created.version, 1);
+  assert.equal(created.chosenAlternative, payload.chosenAlternative);
+  assert.deepEqual(created.identifiedSkills, ['Delegación Efectiva', 'Escucha Activa']);
+  assert.equal(created.skillEntries.length, 1);
+  assert.equal(created.skillEntries[0].skill, 'Delegación Efectiva');
+  assert.equal(created.actionPlan.what, 'Delegar seguimiento del tablero semanal');
+  assert.equal(created.actionPlanCompleted, true);
+  assert.equal(created.actionPlanCompletedAt, '2026-12-24T10:25:00.000Z');
+  assert.equal(created.actionPlanExecutionStatus, 'pending_verification');
+  assert.equal(
+    created.learnings.insights,
+    'Aclarar criterios antes de delegar reduce retrabajo.'
+  );
+
+  // Recuperación por GET detalle y listado tras recarga (sin PATCH intermedio)
+  const getRes = createMockRes();
+  await handleV2Mentorships(
+    createReq({
+      method: 'GET',
+      url: '/api/v2/mentorships?id=ment_qa_full_initial_2d&companyId=company_empresa1_qa&includeMessages=true',
+      query: {
+        id: 'ment_qa_full_initial_2d',
+        companyId: 'company_empresa1_qa',
+        includeMessages: 'true',
+      },
+      session: sessions.adminTania,
+    }),
+    getRes.res,
+    executor,
+    now
+  );
+  assert.equal(getRes.state.statusCode, 200);
+  const fetched = getRes.state.body.mentorship as typeof created;
+  assert.equal(fetched.chosenAlternative, payload.chosenAlternative);
+  assert.deepEqual(fetched.identifiedSkills, ['Delegación Efectiva', 'Escucha Activa']);
+  assert.equal(fetched.skillEntries.length, 1);
+  assert.equal(fetched.actionPlan.what, 'Delegar seguimiento del tablero semanal');
+  assert.equal(fetched.actionPlanCompleted, true);
+  assert.equal(fetched.actionPlanExecutionStatus, 'pending_verification');
+  assert.equal(
+    fetched.learnings.insights,
+    'Aclarar criterios antes de delegar reduce retrabajo.'
+  );
+
+  // Sin tracker de Etapa 5 ni correos en sesión QA
+  assert.equal(db.stage5Trackers.size, 0);
+  assert.equal(db.stage5EmailEvents.length, 0);
+});
+
+test('F2: POST QA rechaza estructuras inválidas y revierte completamente ante fallo en mensajes', async () => {
+  const { db, executor, sessions, now } = setupEmpresa1QaFixture();
+
+  const invalidCases: Array<{ name: string; overrides: Record<string, unknown>; expectedError: string }> = [
+    {
+      name: 'actionPlan no objeto',
+      overrides: { id: 'ment_qa_inv_1', actionPlan: ['no_objeto'] },
+      expectedError: 'INVALID_OBJECT_FIELD',
+    },
+    {
+      name: 'actionPlanCompleted no booleano',
+      overrides: { id: 'ment_qa_inv_2', actionPlanCompleted: 'true' },
+      expectedError: 'INVALID_ACTION_PLAN_COMPLETED',
+    },
+    {
+      name: 'actionPlanCompleted contradictorio',
+      overrides: {
+        id: 'ment_qa_inv_3',
+        actionPlanCompleted: false,
+        actionPlan: { what: 'X', isCompleted: true },
+      },
+      expectedError: 'INCONSISTENT_ACTION_PLAN_COMPLETED',
+    },
+    {
+      name: 'actionPlanExecutionStatus inválido',
+      overrides: { id: 'ment_qa_inv_4', actionPlanExecutionStatus: 'unknown' },
+      expectedError: 'INVALID_EXECUTION_STATUS',
+    },
+    {
+      name: 'learnings no objeto',
+      overrides: { id: 'ment_qa_inv_5', learnings: 'texto_invalido' },
+      expectedError: 'INVALID_OBJECT_FIELD',
+    },
+    {
+      name: 'identifiedSkills no arreglo',
+      overrides: { id: 'ment_qa_inv_6', identifiedSkills: 'Escucha Activa' },
+      expectedError: 'INVALID_ARRAY_FIELD',
+    },
+    {
+      name: 'identifiedSkills exceso de elementos',
+      overrides: {
+        id: 'ment_qa_inv_7',
+        identifiedSkills: Array.from({ length: 51 }, (_, i) => `Skill ${i}`),
+      },
+      expectedError: 'INVALID_IDENTIFIED_SKILLS',
+    },
+    {
+      name: 'skillEntries malformado',
+      overrides: { id: 'ment_qa_inv_8', skillEntries: [{ bad: true }] },
+      expectedError: 'SKILL_NAME_REQUIRED',
+    },
+    {
+      name: 'chosenAlternative no texto',
+      overrides: { id: 'ment_qa_inv_9', chosenAlternative: 12345 },
+      expectedError: 'INVALID_CHOSEN_ALTERNATIVE',
+    },
+    {
+      name: 'chosenAlternative excede límite',
+      overrides: { id: 'ment_qa_inv_10', chosenAlternative: 'a'.repeat(2001) },
+      expectedError: 'INVALID_CHOSEN_ALTERNATIVE',
+    },
+    {
+      name: 'actionPlan excede 64KB',
+      overrides: {
+        id: 'ment_qa_inv_11',
+        actionPlan: { what: 'x'.repeat(66000) },
+      },
+      expectedError: 'PAYLOAD_TOO_LARGE',
+    },
+    {
+      name: 'learnings excede 64KB',
+      overrides: {
+        id: 'ment_qa_inv_12',
+        learnings: { insights: 'x'.repeat(66000) },
+      },
+      expectedError: 'PAYLOAD_TOO_LARGE',
+    },
+  ];
+
+  for (const tc of invalidCases) {
+    const res = createMockRes();
+    await handleV2Mentorships(
+      createReq({
+        method: 'POST',
+        url: '/api/v2/mentorships',
+        session: sessions.adminTania,
+        body: buildFullQaFixturePayload(tc.overrides),
+      }),
+      res.res,
+      executor,
+      now
+    );
+    assert.equal(res.state.statusCode, 400, `Caso ${tc.name} debe responder 400`);
+    assert.equal(
+      res.state.body.error,
+      tc.expectedError,
+      `Caso ${tc.name} debe devolver ${tc.expectedError}`
+    );
+  }
+  assert.equal(db.mentorships.size, 0);
+  assert.equal(db.skills.size, 0);
+
+  // Atomicidad: crear una primera sesión QA con mensaje "qa_2d_conflict_msg"
+  const seed = createMockRes();
+  await handleV2Mentorships(
+    createReq({
+      method: 'POST',
+      url: '/api/v2/mentorships',
+      session: sessions.adminTania,
+      body: buildFullQaFixturePayload({
+        id: 'ment_qa_seed_atomic',
+        messages: [
+          {
+            id: 'qa_2d_conflict_msg',
+            sender: 'leader',
+            stage: 1,
+            text: 'Mensaje existente',
+            timestamp: '2026-12-24T10:01:00.000Z',
+          },
+        ],
+      }),
+    }),
+    seed.res,
+    executor,
+    now
+  );
+  assert.equal(seed.state.statusCode, 201);
+
+  // Segunda creación QA reutilizando ID de mensaje -> 409 y rollback completo (sin fila padre ni skills huérfanas)
+  const failRes = createMockRes();
+  await handleV2Mentorships(
+    createReq({
+      method: 'POST',
+      url: '/api/v2/mentorships',
+      session: sessions.adminTania,
+      body: buildFullQaFixturePayload({
+        id: 'ment_qa_atomic_rollback',
+        messages: [
+          {
+            id: 'qa_2d_conflict_msg',
+            sender: 'leader',
+            stage: 1,
+            text: 'Conflicto de ID',
+            timestamp: '2026-12-24T10:02:00.000Z',
+          },
+        ],
+      }),
+    }),
+    failRes.res,
+    executor,
+    now
+  );
+  assert.equal(failRes.state.statusCode, 409);
+  assert.equal(failRes.state.body.error, 'MESSAGE_ID_CONFLICT');
+  assert.equal(db.mentorships.has('ment_qa_atomic_rollback'), false);
+  assert.equal(db.mentorships.size, 1);
+  assert.equal(db.skills.size, 1);
+  assert.equal(db.messages.size, 1);
+});
+
+test('F3 & F4: Rechaza spoofing de propietario/empresa, mantiene aislamiento QA y no cambia el flujo de mentorías reales', async () => {
+  const { db, executor, sessions, now } = setupEmpresa1QaFixture();
+  const rodrigoId = 'user_d058a0af-d086-47e7-a142-94075691d165';
+
+  // F3: Intentar asignar leaderId de Rodrigo u otra empresa al crear QA con los 7 campos -> 403
+  const spoofLeader = createMockRes();
+  await handleV2Mentorships(
+    createReq({
+      method: 'POST',
+      url: '/api/v2/mentorships',
+      session: sessions.adminTania,
+      body: buildFullQaFixturePayload({
+        id: 'ment_qa_spoof_leader',
+        leaderId: rodrigoId,
+      }),
+    }),
+    spoofLeader.res,
+    executor,
+    now
+  );
+  assert.equal(spoofLeader.state.statusCode, 403);
+  assert.equal(spoofLeader.state.body.error, 'FORBIDDEN_IDENTITY_MISMATCH');
+
+  const spoofCompany = createMockRes();
+  await handleV2Mentorships(
+    createReq({
+      method: 'POST',
+      url: '/api/v2/mentorships',
+      session: sessions.adminTania,
+      body: buildFullQaFixturePayload({
+        id: 'ment_qa_spoof_company',
+        companyId: 'comp_prod_a',
+      }),
+    }),
+    spoofCompany.res,
+    executor,
+    now
+  );
+  assert.equal(spoofCompany.state.statusCode, 403);
+  assert.equal(spoofCompany.state.body.error, 'FORBIDDEN_CROSS_COMPANY');
+
+  // Crear sesión QA válida y verificar aislamiento frente a Rodrigo y Fernanda (RH)
+  const validQa = createMockRes();
+  await handleV2Mentorships(
+    createReq({
+      method: 'POST',
+      url: '/api/v2/mentorships',
+      session: sessions.adminTania,
+      body: buildFullQaFixturePayload({ id: 'ment_qa_isolated_2d' }),
+    }),
+    validQa.res,
+    executor,
+    now
+  );
+  assert.equal(validQa.state.statusCode, 201);
+
+  const rodrigoList = createMockRes();
+  await handleV2Mentorships(
+    createReq({
+      method: 'GET',
+      url: '/api/v2/mentorships?includeMessages=true',
+      query: { includeMessages: 'true' },
+      session: sessions.rodrigoLeader,
+    }),
+    rodrigoList.res,
+    executor,
+    now
+  );
+  assert.equal(rodrigoList.state.statusCode, 200);
+  assert.deepEqual(rodrigoList.state.body.mentorships, []);
+
+  const hrList = createMockRes();
+  await handleV2Mentorships(
+    createReq({
+      method: 'GET',
+      url: '/api/v2/mentorships?companyId=company_empresa1_qa',
+      query: { companyId: 'company_empresa1_qa' },
+      session: sessions.fernandaHr,
+    }),
+    hrList.res,
+    executor,
+    now
+  );
+  assert.equal(hrList.state.statusCode, 403);
+
+  // F4: Flujo real (leader, isTestSession=false) NO persiste los 7 campos QA en POST inicial
+  const realCreate = createMockRes();
+  await handleV2Mentorships(
+    createReq({
+      method: 'POST',
+      url: '/api/v2/mentorships',
+      session: sessions.leaderA1,
+      body: buildFullQaFixturePayload({
+        id: 'ment_real_unchanged_2d',
+        isTestSession: false,
+        testScenarioLabel: undefined,
+        messages: [
+          {
+            id: 'real_2d_msg_1',
+            sender: 'leader',
+            stage: 1,
+            text: 'Mensaje real',
+            timestamp: '2026-12-24T10:01:00.000Z',
+          },
+        ],
+      }),
+    }),
+    realCreate.res,
+    executor,
+    now
+  );
+  assert.equal(realCreate.state.statusCode, 201);
+  const realDto = realCreate.state.body.mentorship as {
+    isTestSession: boolean;
+    chosenAlternative: string | null;
+    identifiedSkills: string[];
+    skillEntries: unknown[];
+    actionPlan: unknown;
+    actionPlanCompleted: boolean;
+    actionPlanExecutionStatus: string | null;
+    learnings: unknown;
+  };
+  assert.equal(realDto.isTestSession, false);
+  assert.equal(realDto.chosenAlternative ?? null, null);
+  assert.deepEqual(realDto.identifiedSkills, []);
+  assert.deepEqual(realDto.skillEntries, []);
+  assert.equal(realDto.actionPlan ?? null, null);
+  assert.equal(realDto.actionPlanCompleted, false);
+  assert.equal(realDto.actionPlanExecutionStatus ?? null, null);
+  assert.equal(realDto.learnings ?? null, null);
+  assert.equal(
+    Array.from(db.skills.values()).filter((s) => s.mentorship_id === 'ment_real_unchanged_2d')
+      .length,
+    0
+  );
+});
+
 

@@ -3525,6 +3525,30 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
       completedAt: newSession.completedAt,
       stageHistory: newSession.stageHistory,
       messages: newSession.messages,
+      ...(newSession.identifiedSkills !== undefined
+        ? { identifiedSkills: newSession.identifiedSkills }
+        : {}),
+      ...(newSession.skillEntries !== undefined
+        ? { skillEntries: newSession.skillEntries }
+        : {}),
+      ...(newSession.chosenAlternative !== undefined
+        ? { chosenAlternative: newSession.chosenAlternative }
+        : {}),
+      ...(newSession.actionPlan !== undefined
+        ? {
+            actionPlan: newSession.actionPlan,
+            actionPlanCompleted: Boolean(newSession.actionPlan.isCompleted),
+            actionPlanCompletedAt: newSession.actionPlan.isCompleted
+              ? newSession.actionPlan.completedAt ?? null
+              : null,
+          }
+        : {}),
+      ...(newSession.actionPlanExecutionStatus !== undefined
+        ? { actionPlanExecutionStatus: newSession.actionPlanExecutionStatus }
+        : {}),
+      ...(newSession.learnings !== undefined
+        ? { learnings: newSession.learnings }
+        : {}),
       isTestSession: true,
       testScenarioLabel: newSession.testScenarioLabel || `Etapa ${stage} (QA)`,
       csrfToken: authGuard.csrfToken,
@@ -4721,24 +4745,63 @@ El Equipo de Lidacta`;
       (currentUser.id === targetMentorship.leaderId ? currentUser.email : '')
     ).trim().toLowerCase();
 
+    const persistFinalReportEmailMetadata = async (fields: {
+      finalReportEmailSent: boolean;
+      finalReportEmailSentAt?: string | null;
+      finalReportEmailId?: string | null;
+      finalReportEmailStatus: 'sent' | 'failed' | 'simulated';
+      finalReportEmailError: string | null;
+    }): Promise<{ saved: boolean; error?: string }> => {
+      const authGuard = assertAuthenticatedMentorshipWriter();
+      if (!authGuard.allowed) {
+        const msg =
+          authGuard.message ||
+          'No autorizado para persistir el estado del reporte final en PostgreSQL.';
+        setMentorshipsError(msg);
+        showToast(msg, 'error');
+        return { saved: false, error: msg };
+      }
+
+      const latestSession =
+        mentorshipsRef.current.find((m) => m.id === caseId) || targetMentorship;
+      const nowIso = new Date().toISOString();
+      const persistRes = await mentorshipService.updateMentorship({
+        mentorshipId: caseId,
+        expectedVersion: getMentorshipVersion(latestSession),
+        ...fields,
+        lastActiveAt: nowIso,
+        csrfToken: authGuard.csrfToken,
+      });
+
+      if (!persistRes.success || !persistRes.data?.mentorship) {
+        const errorMsg =
+          persistRes.message ||
+          'No se pudo guardar el estado del reporte final en PostgreSQL.';
+        setMentorshipsError(errorMsg);
+        showToast(errorMsg, 'error');
+        return { saved: false, error: errorMsg };
+      }
+
+      applyServerMentorshipToState(persistRes.data.mentorship);
+      return { saved: true };
+    };
+
     // REGLA OBLIGATORIA: Utilizar exclusivamente el correo electrónico real y registrado del líder.
     // Queda terminantemente PROHIBIDO inventar o sintetizar direcciones de correo.
     if (!leaderEmail || !leaderEmail.includes('@')) {
       const errMsg = 'No se encontró un correo electrónico real registrado para el líder.';
       console.warn(`[LIDACTA 📧] No se pudo enviar reporte final (caso ${caseId}): ${errMsg}`);
-      setMentorships((prev) =>
-        prev.map((m) =>
-          m.id === caseId
-            ? {
-                ...m,
-                finalReportEmailSent: false,
-                finalReportEmailStatus: 'failed',
-                finalReportEmailError: errMsg,
-              }
-            : m
-        )
-      );
-      return { success: false, message: errMsg };
+      const persisted = await persistFinalReportEmailMetadata({
+        finalReportEmailSent: false,
+        finalReportEmailStatus: 'failed',
+        finalReportEmailError: errMsg,
+      });
+      return {
+        success: false,
+        message: persisted.saved
+          ? errMsg
+          : `${errMsg} Además, no se pudo registrar este estado en PostgreSQL: ${persisted.error}`,
+      };
     }
 
     const leaderName = leaderUser?.name || targetMentorship.leaderName || 'Líder';
@@ -4762,24 +4825,21 @@ El Equipo de Lidacta`;
 
       if (result.success) {
         const isReal = Boolean(result.realSent);
-        setMentorships((prev) =>
-          prev.map((m) =>
-            m.id === caseId
-              ? {
-                  ...m,
-                  finalReportEmailSent: isReal,
-                  finalReportEmailSentAt: new Date().toISOString(),
-                  finalReportEmailId: result.emailId,
-                  finalReportEmailStatus: isReal ? 'sent' : 'simulated',
-                  finalReportEmailError: undefined,
-                }
-              : m
-          )
-        );
+        const persisted = await persistFinalReportEmailMetadata({
+          finalReportEmailSent: isReal,
+          finalReportEmailSentAt: new Date().toISOString(),
+          finalReportEmailId: result.emailId ?? null,
+          finalReportEmailStatus: isReal ? 'sent' : 'simulated',
+          finalReportEmailError: null,
+        });
+        const baseMessage =
+          result.message || 'Reporte final enviado exitosamente al correo del líder.';
         return {
           success: true,
           emailId: result.emailId,
-          message: result.message || 'Reporte final enviado exitosamente al correo del líder.',
+          message: persisted.saved
+            ? baseMessage
+            : `${baseMessage} (Advertencia: no se pudo guardar este estado en PostgreSQL: ${persisted.error})`,
         };
       } else {
         const errorMsg = extractErrorMessage(
@@ -4787,19 +4847,17 @@ El Equipo de Lidacta`;
           'Error al despachar el correo con Resend.'
         );
         console.warn(`[LIDACTA 📧] Envío fallido de reporte final (caso ${caseId}):`, errorMsg);
-        setMentorships((prev) =>
-          prev.map((m) =>
-            m.id === caseId
-              ? {
-                  ...m,
-                  finalReportEmailSent: false,
-                  finalReportEmailStatus: 'failed',
-                  finalReportEmailError: errorMsg,
-                }
-              : m
-          )
-        );
-        return { success: false, message: errorMsg };
+        const persisted = await persistFinalReportEmailMetadata({
+          finalReportEmailSent: false,
+          finalReportEmailStatus: 'failed',
+          finalReportEmailError: errorMsg,
+        });
+        return {
+          success: false,
+          message: persisted.saved
+            ? errorMsg
+            : `${errorMsg} Además, no se pudo registrar este estado en PostgreSQL: ${persisted.error}`,
+        };
       }
     } catch (err: any) {
       const errorMsg = extractErrorMessage(
@@ -4807,19 +4865,17 @@ El Equipo de Lidacta`;
         'Error de red inesperado al entregar correo.'
       );
       console.error(`[LIDACTA 📧] Excepción en envío de reporte final (caso ${caseId}):`, err);
-      setMentorships((prev) =>
-        prev.map((m) =>
-          m.id === caseId
-            ? {
-                ...m,
-                finalReportEmailSent: false,
-                finalReportEmailStatus: 'failed',
-                finalReportEmailError: errorMsg,
-              }
-            : m
-        )
-      );
-      return { success: false, message: errorMsg };
+      const persisted = await persistFinalReportEmailMetadata({
+        finalReportEmailSent: false,
+        finalReportEmailStatus: 'failed',
+        finalReportEmailError: errorMsg,
+      });
+      return {
+        success: false,
+        message: persisted.saved
+          ? errorMsg
+          : `${errorMsg} Además, no se pudo registrar este estado en PostgreSQL: ${persisted.error}`,
+      };
     } finally {
       inFlightFinalReportEmailRef.current.delete(caseId);
     }
@@ -5943,14 +5999,20 @@ El Equipo de Lidacta`;
               `🚨 *LIDACTA: Solicitud de Asesoría 1:1*\n*Líder:* ${currentUser.name}\n*Empresa:* ${currentUser.companyName}\n*Etapa:* ${currentStageNum} (${stageNames[currentStageNum]})\n*Motivo:* ${reasonText}`
             )}`;
 
+      let persistNoteWarning = '';
       if (activeMentorship) {
+        const targetSession =
+          mentorshipsRef.current.find((m) => m.id === activeMentorship.id) || activeMentorship;
+        const confirmTs = new Date().toISOString();
+        const safeReqKey = (returnedId || `${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '_');
+
         const leaderNoteMsg = {
-          id: `msg_${Date.now()}_lead_req`,
-          caseId: activeMentorship.id,
-          mentorshipId: activeMentorship.id,
+          id: `msg_1on1_${safeReqKey}_lead_req`,
+          caseId: targetSession.id,
+          mentorshipId: targetSession.id,
           sender: 'leader' as const,
           text: `[Solicitud de Asesoría 1:1 enviada a ${adminUser.name || 'Tania Padierna'}]\nMotivo: "${reasonText}"`,
-          timestamp: new Date().toISOString(),
+          timestamp: confirmTs,
           stage: currentStageNum,
         };
 
@@ -5959,31 +6021,53 @@ El Equipo de Lidacta`;
           : `Tu solicitud quedó registrada en el Panel de Mentoría (el envío automático por correo no estuvo disponible en este momento)`;
 
         const lidactaConfirmMsg = {
-          id: `msg_${Date.now()}_lid_confirm`,
-          caseId: activeMentorship.id,
-          mentorshipId: activeMentorship.id,
+          id: `msg_1on1_${safeReqKey}_lid_confirm`,
+          caseId: targetSession.id,
+          mentorshipId: targetSession.id,
           sender: 'lidacta' as const,
           text: `He recibido tu solicitud para una Asesoría 1:1, ${currentUser.name}. ${emailDeliveryNote} para ${adminUser.name || 'Tania Padierna'} (Dirección de Mentoría) con tu contexto de la Etapa ${currentStageNum}. Nos pondremos en contacto contigo a la brevedad. Tu conversación sigue siendo 100% confidencial.`,
-          timestamp: new Date().toISOString(),
+          timestamp: confirmTs,
           stage: currentStageNum,
         };
 
-        setMentorships((prev) =>
-          prev.map((m) =>
-            m.id === activeMentorship.id
-              ? {
-                  ...m,
-                  messages: [...m.messages, leaderNoteMsg, lidactaConfirmMsg],
-                  lastActiveAt: new Date().toISOString(),
-                }
-              : m
-          )
-        );
+        const authGuard = assertAuthenticatedMentorshipWriter();
+        if (!authGuard.allowed) {
+          persistNoteWarning =
+            authGuard.message ||
+            'No se pudieron guardar los mensajes de confirmación en PostgreSQL.';
+          setMentorshipsError(persistNoteWarning);
+          showToast(persistNoteWarning, 'error');
+        } else {
+          const appendRes = await mentorshipService.appendMessages({
+            mentorshipId: targetSession.id,
+            messages: [leaderNoteMsg, lidactaConfirmMsg],
+            expectedVersion: getMentorshipVersion(targetSession),
+            lastActiveAt: confirmTs,
+            csrfToken: authGuard.csrfToken || csrfToken,
+          });
+          if (appendRes.success && appendRes.data) {
+            applyServerMessagesToState(
+              targetSession.id,
+              appendRes.data.version,
+              appendRes.data.allMessages,
+              confirmTs
+            );
+          } else {
+            persistNoteWarning =
+              appendRes.message ||
+              'La solicitud se registró, pero no se pudieron guardar los mensajes de confirmación en PostgreSQL.';
+            setMentorshipsError(persistNoteWarning);
+            showToast(persistNoteWarning, 'error');
+          }
+        }
       }
 
+      const baseSuccessMsg = data.message || 'Solicitud registrada exitosamente.';
       return {
         success: true,
-        message: data.message || 'Solicitud registrada exitosamente.',
+        message: persistNoteWarning
+          ? `${baseSuccessMsg} (${persistNoteWarning})`
+          : baseSuccessMsg,
         notificationId: returnedId,
         whatsappUrl: serverWhatsappUrl,
         realEmailSent,
@@ -6324,15 +6408,8 @@ El Equipo de Lidacta`;
       return prev.map((c) => (c.id === currentUser.companyId ? { ...c, name: cleanCompany } : c));
     });
 
-    if (currentUser.role === 'leader') {
-      setMentorships((prev) =>
-        prev.map((m) =>
-          m.leaderId === currentUser.id
-            ? { ...m, companyName: cleanCompany, leaderArea: cleanArea || m.leaderArea }
-            : m
-        )
-      );
-    }
+    // Los datos canónicos de nombre/empresa/área viven en users y companies;
+    // las mentorías conservan el snapshot registrado en PostgreSQL al crearse.
 
     showToast('¡Perfil completado y guardado correctamente!', 'success');
     openRoleWelcomeModal(updatedUser.role, updatedUser.name);
@@ -6394,18 +6471,8 @@ El Equipo de Lidacta`;
       );
     }
 
-    setMentorships((prev) =>
-      prev.map((m) =>
-        m.leaderId === userId
-          ? {
-              ...m,
-              leaderName: cleanName,
-              companyName: updates.companyName?.trim() || m.companyName,
-              leaderArea: updates.area?.trim() || m.leaderArea,
-            }
-          : m
-      )
-    );
+    // No mutar copias locales de mentorías: nombre/empresa/área canónicos se
+    // actualizan en users/companies y las mentorías mantienen su snapshot de servidor.
 
     showToast('Perfil actualizado correctamente en la Base de Datos Central', 'success');
     return { success: true, message: 'Perfil actualizado correctamente en la Base de Datos Central' };
