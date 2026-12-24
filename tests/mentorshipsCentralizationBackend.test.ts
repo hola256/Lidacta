@@ -3498,3 +3498,607 @@ test('D8 & D9 & D10 & D11: Líder production aislado de QA, RH bloqueado, cero t
   );
   assert.equal(otherAdminCrossGet.state.statusCode, 403);
 });
+
+// ============================================================================
+// GRUPO E: BRECHAS PRIORITARIAS ETAPA 3 (TRANSITION_STAGE, RODRIGO, DIVERGENCIAS, WRAPPERS/CSRF, CONCURRENCIA)
+// ============================================================================
+
+test('E1: POST /api/v2/mentorships?action=transition_stage valida transición, versión, aislamiento, RH y CSRF', async () => {
+  const { db, executor, sessions, now } = setupFixture();
+
+  const createRes = createMockRes();
+  await handleV2Mentorships(
+    createReq({
+      method: 'POST',
+      url: '/api/v2/mentorships',
+      session: sessions.leaderA1,
+      body: {
+        id: 'ment_e1_transition',
+        title: 'Transición de etapa directa',
+        initialChallenge: 'Validar action=transition_stage',
+        theme: 'Alineación',
+      },
+    }),
+    createRes.res,
+    executor,
+    now
+  );
+  assert.equal(createRes.state.statusCode, 201);
+  assert.equal((createRes.state.body.mentorship as { version: number }).version, 1);
+
+  // 1) Transición válida: etapa 1 -> etapa 2 y version 1 -> 2
+  const validRes = createMockRes();
+  await handleV2Mentorships(
+    createReq({
+      method: 'POST',
+      url: '/api/v2/mentorships?action=transition_stage&id=ment_e1_transition',
+      query: { action: 'transition_stage', id: 'ment_e1_transition' },
+      session: sessions.leaderA1,
+      body: {
+        currentStage: 2,
+        stageReadyToAdvance: null,
+        expectedVersion: 1,
+        stageHistory: [
+          {
+            stage: 1,
+            stageName: 'Explorar',
+            enteredAt: '2026-12-23T18:00:00.000Z',
+            completedAt: '2026-12-23T18:05:00.000Z',
+          },
+          {
+            stage: 2,
+            stageName: 'Enfocar',
+            enteredAt: '2026-12-23T18:05:00.000Z',
+          },
+        ],
+      },
+    }),
+    validRes.res,
+    executor,
+    now
+  );
+  assert.equal(validRes.state.statusCode, 200);
+  const transitioned = validRes.state.body.mentorship as {
+    currentStage: number;
+    version: number;
+  };
+  assert.equal(transitioned.currentStage, 2);
+  assert.equal(transitioned.version, 2);
+  assert.equal(db.mentorships.get('ment_e1_transition')?.current_stage, 2);
+  assert.equal(db.mentorships.get('ment_e1_transition')?.version, 2);
+
+  // 2) expectedVersion obsoleto -> 409 VERSION_CONFLICT sin mutar datos
+  const conflictRes = createMockRes();
+  await handleV2Mentorships(
+    createReq({
+      method: 'POST',
+      url: '/api/v2/mentorships?action=transition_stage&id=ment_e1_transition',
+      query: { action: 'transition_stage', id: 'ment_e1_transition' },
+      session: sessions.leaderA1,
+      body: {
+        currentStage: 3,
+        expectedVersion: 1,
+      },
+    }),
+    conflictRes.res,
+    executor,
+    now
+  );
+  assert.equal(conflictRes.state.statusCode, 409);
+  assert.equal(conflictRes.state.body.error, 'VERSION_CONFLICT');
+  assert.equal(db.mentorships.get('ment_e1_transition')?.current_stage, 2);
+  assert.equal(db.mentorships.get('ment_e1_transition')?.version, 2);
+
+  // 3) Otro líder de la misma empresa, líder de otra empresa y RH bloqueados con 403
+  const otherSameCompany = createMockRes();
+  await handleV2Mentorships(
+    createReq({
+      method: 'POST',
+      url: '/api/v2/mentorships?action=transition_stage&id=ment_e1_transition',
+      query: { action: 'transition_stage', id: 'ment_e1_transition' },
+      session: sessions.leaderA2,
+      body: { currentStage: 3, expectedVersion: 2 },
+    }),
+    otherSameCompany.res,
+    executor,
+    now
+  );
+  assert.equal(otherSameCompany.state.statusCode, 403);
+  assert.equal(otherSameCompany.state.body.error, 'FORBIDDEN_IDENTITY_MISMATCH');
+
+  const otherCompanyLeader = createMockRes();
+  await handleV2Mentorships(
+    createReq({
+      method: 'POST',
+      url: '/api/v2/mentorships?action=transition_stage&id=ment_e1_transition',
+      query: { action: 'transition_stage', id: 'ment_e1_transition' },
+      session: sessions.leaderB1,
+      body: { currentStage: 3, expectedVersion: 2 },
+    }),
+    otherCompanyLeader.res,
+    executor,
+    now
+  );
+  assert.equal(otherCompanyLeader.state.statusCode, 403);
+  assert.equal(otherCompanyLeader.state.body.error, 'FORBIDDEN_CROSS_COMPANY');
+
+  const hrRes = createMockRes();
+  await handleV2Mentorships(
+    createReq({
+      method: 'POST',
+      url: '/api/v2/mentorships?action=transition_stage&id=ment_e1_transition',
+      query: { action: 'transition_stage', id: 'ment_e1_transition' },
+      session: sessions.hrA1,
+      body: { currentStage: 3, expectedVersion: 2 },
+    }),
+    hrRes.res,
+    executor,
+    now
+  );
+  assert.equal(hrRes.state.statusCode, 403);
+  assert.equal(hrRes.state.body.error, 'FORBIDDEN_ROLE');
+
+  // 4) Protección CSRF: ausente e inválido -> 403 sin mutar
+  const missingCsrfReq = createReq({
+    method: 'POST',
+    url: '/api/v2/mentorships?action=transition_stage&id=ment_e1_transition',
+    query: { action: 'transition_stage', id: 'ment_e1_transition' },
+    session: sessions.leaderA1,
+    body: { currentStage: 3, expectedVersion: 2 },
+  });
+  delete missingCsrfReq.headers!['x-csrf-token'];
+  const missingCsrfRes = createMockRes();
+  await handleV2Mentorships(missingCsrfReq, missingCsrfRes.res, executor, now);
+  assert.equal(missingCsrfRes.state.statusCode, 403);
+  assert.equal(missingCsrfRes.state.body.error, 'CSRF_TOKEN_MISSING');
+
+  const invalidCsrfReq = createReq({
+    method: 'POST',
+    url: '/api/v2/mentorships?action=transition_stage&id=ment_e1_transition',
+    query: { action: 'transition_stage', id: 'ment_e1_transition' },
+    session: sessions.leaderA1,
+    body: { currentStage: 3, expectedVersion: 2 },
+  });
+  invalidCsrfReq.headers!['x-csrf-token'] = 'csrf_invalido_123456';
+  const invalidCsrfRes = createMockRes();
+  await handleV2Mentorships(invalidCsrfReq, invalidCsrfRes.res, executor, now);
+  assert.equal(invalidCsrfRes.state.statusCode, 403);
+  assert.equal(invalidCsrfRes.state.body.error, 'CSRF_TOKEN_INVALID');
+
+  assert.equal(db.mentorships.get('ment_e1_transition')?.current_stage, 2);
+  assert.equal(db.mentorships.get('ment_e1_transition')?.version, 2);
+});
+
+test('E2: migrate_local escenario real de Rodrigo (production en company_empresa1_qa con is_test_company=true) fuera y dentro de allowlist Etapa 5 sin correos', async () => {
+  const rodrigoId = 'user_d058a0af-d086-47e7-a142-94075691d165';
+
+  // Caso A: company_empresa1_qa FUERA de STAGE5_ALLOWED_TEST_COMPANY_IDS
+  {
+    const { db, executor, sessions, now } = setupEmpresa1QaFixture();
+    const res = createMockRes();
+    await handleV2Mentorships(
+      createReq({
+        method: 'POST',
+        url: '/api/v2/mentorships?action=migrate_local',
+        query: { action: 'migrate_local' },
+        session: sessions.rodrigoLeader,
+        body: {
+          mentorship: buildLocalMentorshipPayload({
+            id: 'ment_rodrigo_outside_allowlist',
+            leaderId: rodrigoId,
+            companyId: 'company_empresa1_qa',
+            leaderName: 'Rodrigo Villa',
+            companyName: 'Empresa1 QA',
+            isTestSession: false,
+          }),
+        },
+      }),
+      res.res,
+      executor,
+      now,
+      { env: { STAGE5_ALLOWED_TEST_COMPANY_IDS: '' } }
+    );
+
+    assert.equal(res.state.statusCode, 201);
+    assert.equal(res.state.body.outcome, 'migrated');
+    const dto = res.state.body.mentorship as {
+      leaderId: string;
+      companyId: string;
+      isTestSession: boolean;
+      originSource: string;
+    };
+    assert.equal(dto.leaderId, rodrigoId);
+    assert.equal(dto.companyId, 'company_empresa1_qa');
+    assert.equal(dto.isTestSession, false);
+    assert.equal(dto.originSource, 'migrated_localstorage');
+    assert.deepEqual(res.state.body.stage5Sync, {
+      synced: false,
+      skippedQa: true,
+    });
+    assert.equal(db.stage5Trackers.has('ment_rodrigo_outside_allowlist'), false);
+    assert.equal(db.stage5EmailEvents.length, 0);
+    assert.equal(
+      db.executedQueries.filter((q) => q.includes('stage5_followup_email_events'))
+        .length,
+      0
+    );
+  }
+
+  // Caso B: company_empresa1_qa DENTRO de STAGE5_ALLOWED_TEST_COMPANY_IDS
+  {
+    const { db, executor, sessions, now } = setupEmpresa1QaFixture();
+    const res = createMockRes();
+    await handleV2Mentorships(
+      createReq({
+        method: 'POST',
+        url: '/api/v2/mentorships?action=migrate_local',
+        query: { action: 'migrate_local' },
+        session: sessions.rodrigoLeader,
+        body: {
+          mentorship: buildLocalMentorshipPayload({
+            id: 'ment_rodrigo_inside_allowlist',
+            leaderId: rodrigoId,
+            companyId: 'company_empresa1_qa',
+            leaderName: 'Rodrigo Villa',
+            companyName: 'Empresa1 QA',
+            isTestSession: false,
+          }),
+        },
+      }),
+      res.res,
+      executor,
+      now,
+      { env: { STAGE5_ALLOWED_TEST_COMPANY_IDS: 'company_empresa1_qa' } }
+    );
+
+    assert.equal(res.state.statusCode, 201);
+    assert.equal(res.state.body.outcome, 'migrated');
+    const dto = res.state.body.mentorship as {
+      leaderId: string;
+      companyId: string;
+      isTestSession: boolean;
+    };
+    assert.equal(dto.leaderId, rodrigoId);
+    assert.equal(dto.companyId, 'company_empresa1_qa');
+    assert.equal(dto.isTestSession, false);
+    assert.deepEqual(res.state.body.stage5Sync, { synced: true });
+    const tracker = db.stage5Trackers.get('ment_rodrigo_inside_allowlist');
+    assert.ok(tracker);
+    assert.equal(tracker.leader_id, rodrigoId);
+    assert.equal(tracker.company_id, 'company_empresa1_qa');
+    assert.equal(tracker.current_stage, 5);
+    assert.equal(db.stage5EmailEvents.length, 0);
+    assert.equal(
+      db.executedQueries.filter((q) => q.includes('stage5_followup_email_events'))
+        .length,
+      0
+    );
+  }
+});
+
+test('E3: detectLocalMigrationDivergences detecta title, currentStage, status, actionPlan, actionPlanCompleted, learnings, finalFeedbackReport y timestamps de mensajes con 409 sin sobrescribir', async () => {
+  const { db, executor, sessions, now } = setupFixture();
+  const basePayload = buildLocalMentorshipPayload({
+    id: 'ment_e3_divergences',
+    learnings: { keyTakeaway: 'Delegar con seguimiento semanal' },
+    finalFeedbackReport: { summary: 'Avance sólido en escucha activa' },
+  });
+
+  const seed = createMockRes();
+  await handleV2Mentorships(
+    createReq({
+      method: 'POST',
+      url: '/api/v2/mentorships?action=migrate_local',
+      query: { action: 'migrate_local' },
+      session: sessions.leaderA1,
+      body: { mentorship: basePayload },
+    }),
+    seed.res,
+    executor,
+    now
+  );
+  assert.equal(seed.state.statusCode, 201);
+
+  const originalRow = structuredClone(db.mentorships.get('ment_e3_divergences')!);
+  const originalMsg1Timestamp = db.messages.get('msg_1')!.timestamp;
+
+  const divergenceCases: Array<{
+    name: string;
+    expectedCode: string;
+    payload: Record<string, unknown>;
+  }> = [
+    {
+      name: 'title',
+      expectedCode: 'title_mismatch',
+      payload: buildLocalMentorshipPayload({
+        ...basePayload,
+        title: 'Título alterado en respaldo',
+      }),
+    },
+    {
+      name: 'currentStage',
+      expectedCode: 'current_stage_mismatch',
+      payload: buildLocalMentorshipPayload({
+        ...basePayload,
+        currentStage: 4,
+      }),
+    },
+    {
+      name: 'status',
+      expectedCode: 'status_mismatch',
+      payload: buildLocalMentorshipPayload({
+        ...basePayload,
+        status: 'active',
+      }),
+    },
+    {
+      name: 'actionPlan',
+      expectedCode: 'action_plan_mismatch',
+      payload: buildLocalMentorshipPayload({
+        ...basePayload,
+        actionPlan: {
+          goal: 'Objetivo diferente',
+          actions: [{ id: 'act_1', text: 'Otra acción', done: false }],
+          isCompleted: true,
+          completedAt: '2026-12-22T15:30:00.000Z',
+        },
+      }),
+    },
+    {
+      name: 'actionPlanCompleted',
+      expectedCode: 'action_plan_completed_mismatch',
+      payload: buildLocalMentorshipPayload({
+        ...basePayload,
+        actionPlanCompleted: false,
+        actionPlanCompletedAt: null,
+        actionPlan: {
+          goal: 'Recuperar ritmo sostenible con el equipo',
+          actions: [{ id: 'act_1', text: 'Reunión 1:1 semanal', done: true }],
+          isCompleted: false,
+          completedAt: null,
+        },
+      }),
+    },
+    {
+      name: 'learnings',
+      expectedCode: 'learnings_mismatch',
+      payload: buildLocalMentorshipPayload({
+        ...basePayload,
+        learnings: { keyTakeaway: 'Aprendizaje distinto' },
+      }),
+    },
+    {
+      name: 'finalFeedbackReport',
+      expectedCode: 'final_feedback_report_mismatch',
+      payload: buildLocalMentorshipPayload({
+        ...basePayload,
+        finalFeedbackReport: { summary: 'Reporte diferente' },
+      }),
+    },
+    {
+      name: 'message timestamp',
+      expectedCode: 'messages_content_mismatch',
+      payload: buildLocalMentorshipPayload({
+        ...basePayload,
+        messages: (basePayload.messages as Array<Record<string, unknown>>).map(
+          (m, idx) =>
+            idx === 0 ? { ...m, timestamp: '2026-12-18T09:01:30.000Z' } : m
+        ),
+      }),
+    },
+  ];
+
+  for (const tc of divergenceCases) {
+    const res = createMockRes();
+    await handleV2Mentorships(
+      createReq({
+        method: 'POST',
+        url: '/api/v2/mentorships?action=migrate_local',
+        query: { action: 'migrate_local' },
+        session: sessions.leaderA1,
+        body: { mentorship: tc.payload },
+      }),
+      res.res,
+      executor,
+      now
+    );
+    assert.equal(res.state.statusCode, 409, `Caso ${tc.name} debe devolver 409`);
+    assert.equal(
+      res.state.body.error,
+      'MIGRATION_DATA_DIVERGENCE',
+      `Caso ${tc.name} debe devolver MIGRATION_DATA_DIVERGENCE`
+    );
+    const details = res.state.body.details as { divergences: string[] };
+    assert.ok(
+      details.divergences.includes(tc.expectedCode),
+      `Caso ${tc.name} debe reportar ${tc.expectedCode}; obtuvo ${JSON.stringify(details.divergences)}`
+    );
+  }
+
+  // Verificar que ningún dato fue sobrescrito
+  const afterRow = db.mentorships.get('ment_e3_divergences')!;
+  assert.equal(afterRow.title, originalRow.title);
+  assert.equal(afterRow.current_stage, originalRow.current_stage);
+  assert.equal(afterRow.status, originalRow.status);
+  assert.equal(afterRow.action_plan_completed, originalRow.action_plan_completed);
+  assert.deepEqual(afterRow.action_plan, originalRow.action_plan);
+  assert.deepEqual(afterRow.learnings, originalRow.learnings);
+  assert.deepEqual(afterRow.final_feedback_report, originalRow.final_feedback_report);
+  assert.equal(db.messages.get('msg_1')!.timestamp, originalMsg1Timestamp);
+
+  // Mismo instante con offset +00:00 (sin falso positivo) -> 200 already_exists
+  const sameInstantRes = createMockRes();
+  await handleV2Mentorships(
+    createReq({
+      method: 'POST',
+      url: '/api/v2/mentorships?action=migrate_local',
+      query: { action: 'migrate_local' },
+      session: sessions.leaderA1,
+      body: {
+        mentorship: buildLocalMentorshipPayload({
+          ...basePayload,
+          messages: (basePayload.messages as Array<Record<string, unknown>>).map(
+            (m, idx) =>
+              idx === 0 ? { ...m, timestamp: '2026-12-18T09:01:00+00:00' } : m
+          ),
+        }),
+      },
+    }),
+    sameInstantRes.res,
+    executor,
+    now
+  );
+  assert.equal(sameInstantRes.state.statusCode, 200);
+  assert.equal(sameInstantRes.state.body.outcome, 'already_exists');
+});
+
+test('E4: migrate_local acepta wrappers body.mentorship y body.session y rechaza CSRF ausente o inválido', async () => {
+  const { db, executor, sessions, now } = setupFixture();
+
+  // Wrapper body.mentorship
+  const resMentorshipWrapper = createMockRes();
+  await handleV2Mentorships(
+    createReq({
+      method: 'POST',
+      url: '/api/v2/mentorships?action=migrate_local',
+      query: { action: 'migrate_local' },
+      session: sessions.leaderA1,
+      body: {
+        mentorship: buildLocalMentorshipPayload({
+          id: 'ment_e4_wrapper_mentorship',
+          messages: [
+            {
+              id: 'e4_m1',
+              sender: 'leader',
+              stage: 1,
+              text: 'Mensaje wrapper mentorship',
+              timestamp: '2026-12-18T09:01:00.000Z',
+            },
+          ],
+        }),
+      },
+    }),
+    resMentorshipWrapper.res,
+    executor,
+    now
+  );
+  assert.equal(resMentorshipWrapper.state.statusCode, 201);
+  assert.equal(resMentorshipWrapper.state.body.outcome, 'migrated');
+  assert.ok(db.mentorships.has('ment_e4_wrapper_mentorship'));
+
+  // Wrapper body.session
+  const resSessionWrapper = createMockRes();
+  await handleV2Mentorships(
+    createReq({
+      method: 'POST',
+      url: '/api/v2/mentorships?action=migrate_local',
+      query: { action: 'migrate_local' },
+      session: sessions.leaderA1,
+      body: {
+        session: buildLocalMentorshipPayload({
+          id: 'ment_e4_wrapper_session',
+          messages: [
+            {
+              id: 'e4_s1',
+              sender: 'leader',
+              stage: 1,
+              text: 'Mensaje wrapper session',
+              timestamp: '2026-12-18T09:01:00.000Z',
+            },
+          ],
+        }),
+      },
+    }),
+    resSessionWrapper.res,
+    executor,
+    now
+  );
+  assert.equal(resSessionWrapper.state.statusCode, 201);
+  assert.equal(resSessionWrapper.state.body.outcome, 'migrated');
+  assert.ok(db.mentorships.has('ment_e4_wrapper_session'));
+
+  // CSRF ausente -> 403 CSRF_TOKEN_MISSING sin insertar
+  const missingReq = createReq({
+    method: 'POST',
+    url: '/api/v2/mentorships?action=migrate_local',
+    query: { action: 'migrate_local' },
+    session: sessions.leaderA1,
+    body: {
+      mentorship: buildLocalMentorshipPayload({ id: 'ment_e4_csrf_missing' }),
+    },
+  });
+  delete missingReq.headers!['x-csrf-token'];
+  const missingRes = createMockRes();
+  await handleV2Mentorships(missingReq, missingRes.res, executor, now);
+  assert.equal(missingRes.state.statusCode, 403);
+  assert.equal(missingRes.state.body.error, 'CSRF_TOKEN_MISSING');
+  assert.equal(db.mentorships.has('ment_e4_csrf_missing'), false);
+
+  // CSRF inválido -> 403 CSRF_TOKEN_INVALID sin insertar
+  const invalidReq = createReq({
+    method: 'POST',
+    url: '/api/v2/mentorships?action=migrate_local',
+    query: { action: 'migrate_local' },
+    session: sessions.leaderA1,
+    body: {
+      session: buildLocalMentorshipPayload({ id: 'ment_e4_csrf_invalid' }),
+    },
+  });
+  invalidReq.headers!['x-csrf-token'] = 'csrf_invalido_migrate';
+  const invalidRes = createMockRes();
+  await handleV2Mentorships(invalidReq, invalidRes.res, executor, now);
+  assert.equal(invalidRes.state.statusCode, 403);
+  assert.equal(invalidRes.state.body.error, 'CSRF_TOKEN_INVALID');
+  assert.equal(db.mentorships.has('ment_e4_csrf_invalid'), false);
+});
+
+test('E5: Dos solicitudes concurrentes migrate_local con el mismo ID y payload no duplican registros', async () => {
+  const { db, executor, sessions, now } = setupFixture();
+  const payload = buildLocalMentorshipPayload({
+    id: 'ment_e5_concurrent',
+  });
+
+  const res1 = createMockRes();
+  const res2 = createMockRes();
+  await Promise.all([
+    handleV2Mentorships(
+      createReq({
+        method: 'POST',
+        url: '/api/v2/mentorships?action=migrate_local',
+        query: { action: 'migrate_local' },
+        session: sessions.leaderA1,
+        body: { mentorship: payload },
+      }),
+      res1.res,
+      executor,
+      now
+    ),
+    handleV2Mentorships(
+      createReq({
+        method: 'POST',
+        url: '/api/v2/mentorships?action=migrate_local',
+        query: { action: 'migrate_local' },
+        session: sessions.leaderA1,
+        body: { mentorship: payload },
+      }),
+      res2.res,
+      executor,
+      now
+    ),
+  ]);
+
+  const statuses = [res1.state.statusCode, res2.state.statusCode].sort();
+  assert.deepEqual(statuses, [200, 201]);
+
+  const outcomes = [
+    res1.state.body.outcome as string,
+    res2.state.body.outcome as string,
+  ].sort();
+  assert.deepEqual(outcomes, ['already_exists', 'migrated']);
+
+  assert.equal(db.mentorships.size, 1);
+  assert.equal(db.messages.size, 3);
+  assert.equal(db.stageHistory.size, 3);
+  assert.equal(db.skills.size, 1);
+});
+

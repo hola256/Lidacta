@@ -1701,11 +1701,52 @@ function isoDatesEqual(a?: string | null, b?: string | null): boolean {
 
 function detectLocalMigrationDivergences(params: {
   existing: MentorshipRecordDto;
+  incomingTitle: string;
+  incomingCurrentStage: MentorshipStage;
+  incomingStatus: MentorshipStatus;
+  incomingActionPlan: Record<string, unknown> | null;
+  incomingActionPlanCompleted: boolean;
+  incomingLearnings: Record<string, unknown> | null;
+  incomingFinalFeedbackReport: Record<string, unknown> | null;
   incomingMessages: ValidatedMessageInput[];
   incomingStageHistory: ValidatedStageHistoryInput[];
   incomingSkills: ValidatedSkillEntryInput[];
 }): string[] {
   const reasons: string[] = [];
+
+  if (params.existing.title !== params.incomingTitle) {
+    reasons.push('title_mismatch');
+  }
+  if (params.existing.currentStage !== params.incomingCurrentStage) {
+    reasons.push('current_stage_mismatch');
+  }
+  if (params.existing.status !== params.incomingStatus) {
+    reasons.push('status_mismatch');
+  }
+  if (
+    stableJsonSerialize(params.existing.actionPlan ?? null) !==
+    stableJsonSerialize(params.incomingActionPlan ?? null)
+  ) {
+    reasons.push('action_plan_mismatch');
+  }
+  if (
+    Boolean(params.existing.actionPlanCompleted) !==
+    Boolean(params.incomingActionPlanCompleted)
+  ) {
+    reasons.push('action_plan_completed_mismatch');
+  }
+  if (
+    stableJsonSerialize(params.existing.learnings ?? null) !==
+    stableJsonSerialize(params.incomingLearnings ?? null)
+  ) {
+    reasons.push('learnings_mismatch');
+  }
+  if (
+    stableJsonSerialize(params.existing.finalFeedbackReport ?? null) !==
+    stableJsonSerialize(params.incomingFinalFeedbackReport ?? null)
+  ) {
+    reasons.push('final_feedback_report_mismatch');
+  }
 
   if (params.existing.messages.length !== params.incomingMessages.length) {
     reasons.push('messages_count_mismatch');
@@ -1718,6 +1759,7 @@ function detectLocalMigrationDivergences(params: {
         ex.sender !== inc.sender ||
         ex.stage !== inc.stage ||
         ex.text !== inc.text ||
+        !isoDatesEqual(ex.timestamp, inc.timestamp) ||
         Boolean(ex.isLeaderVoiceQuote) !== Boolean(inc.isLeaderVoiceQuote) ||
         Boolean(ex.isError) !== Boolean(inc.isError)
       ) {
@@ -3281,6 +3323,13 @@ export async function migrateLocalMentorshipTx(
 
     const divergences = detectLocalMigrationDivergences({
       existing: existingDto,
+      incomingTitle: title,
+      incomingCurrentStage: currentStage,
+      incomingStatus: status,
+      incomingActionPlan: actionPlan,
+      incomingActionPlanCompleted: actionPlanCompleted,
+      incomingLearnings: learnings,
+      incomingFinalFeedbackReport: finalFeedbackReport,
       incomingMessages: messages,
       incomingStageHistory: stageHistory,
       incomingSkills: skillEntries,
@@ -3432,6 +3481,13 @@ export async function migrateLocalMentorshipTx(
     const existingDto = hydratedRaced[0];
     const divergences = detectLocalMigrationDivergences({
       existing: existingDto,
+      incomingTitle: title,
+      incomingCurrentStage: currentStage,
+      incomingStatus: status,
+      incomingActionPlan: actionPlan,
+      incomingActionPlanCompleted: actionPlanCompleted,
+      incomingLearnings: learnings,
+      incomingFinalFeedbackReport: finalFeedbackReport,
       incomingMessages: messages,
       incomingStageHistory: stageHistory,
       incomingSkills: skillEntries,
