@@ -4,6 +4,7 @@ import {
   handleV2Consents,
   handleV2CronStage5Followups,
   handleV2Invitations,
+  handleV2Mentorships,
   handleV2Stage5Followups,
   handleV2Users,
   type HttpHandlerRequest,
@@ -19,6 +20,7 @@ export type V2RouteName =
   | 'users'
   | 'invitations'
   | 'consents'
+  | 'mentorships'
   | 'stage5-followups'
   | 'cron-stage5-followups';
 
@@ -28,6 +30,7 @@ const VALID_V2_ROUTES = new Set<string>([
   'users',
   'invitations',
   'consents',
+  'mentorships',
   'stage5-followups',
   'cron-stage5-followups',
 ]);
@@ -80,6 +83,8 @@ export async function routeV2Request(
       return handleV2Invitations(req, res, dbOverride, now);
     case 'consents':
       return handleV2Consents(req, res, dbOverride, now);
+    case 'mentorships':
+      return handleV2Mentorships(req, res, dbOverride, now);
     case 'stage5-followups':
       return handleV2Stage5Followups(req, res, dbOverride, now);
     case 'cron-stage5-followups':
