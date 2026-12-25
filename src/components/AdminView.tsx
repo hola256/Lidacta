@@ -1,5 +1,9 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { useLidacta } from '../context/LidactaContext';
+import {
+  useLidacta,
+  filterOwnQaMentorships,
+  isAuthorizedQaSessionAdmin,
+} from '../context/LidactaContext';
 import { ActionPlanExecutionStatus, CompanyContext, MentorshipSession, StageNumber, UserProfile } from '../types/lidacta';
 import { INTERNAL_LIBRARY_CATALOG, EXTERNAL_SOURCES_CATALOG } from '../data/mockData';
 import { AddUserModal, EditUserModal, DeleteUserModal, ViewUserModal } from './UserManagementModals';
@@ -66,6 +70,8 @@ export const AdminView: React.FC = () => {
     mentorships,
     allUsers,
     currentUser,
+    sessionUser,
+    isAuthenticated,
     notifications,
     recommendedResources,
     systemAlerts,
@@ -82,6 +88,7 @@ export const AdminView: React.FC = () => {
     updateUser,
     impersonateUser,
     impersonateRole,
+    openQaSessionViewer,
     openRoleWelcomeModal,
     createTestSessionAtStage,
     clearAllTestSessions,
@@ -95,6 +102,33 @@ export const AdminView: React.FC = () => {
   const [qaStage6Scenario, setQaStage6Scenario] =
     useState<ActionPlanExecutionStatus>('pending_verification');
   const [isLaunchingQaSession, setIsLaunchingQaSession] = useState(false);
+  const [selectedQaSessionId, setSelectedQaSessionId] = useState<string>('');
+  const [qaViewerError, setQaViewerError] = useState<string | null>(null);
+
+  const isQaViewerAuthorized = useMemo(
+    () => isAuthorizedQaSessionAdmin({ isAuthenticated, sessionUser }),
+    [isAuthenticated, sessionUser]
+  );
+
+  const ownQaSessions = useMemo(() => {
+    const filtered = filterOwnQaMentorships({
+      mentorships,
+      isAuthenticated,
+      sessionUser,
+    });
+    return [...filtered].sort((a, b) => {
+      const timeA = Date.parse(a.lastActiveAt || a.startedAt || '') || 0;
+      const timeB = Date.parse(b.lastActiveAt || b.startedAt || '') || 0;
+      return timeB - timeA;
+    });
+  }, [mentorships, isAuthenticated, sessionUser]);
+
+  const effectiveSelectedQaId = useMemo(() => {
+    if (ownQaSessions.some((m) => m.id === selectedQaSessionId)) {
+      return selectedQaSessionId;
+    }
+    return ownQaSessions[0]?.id || '';
+  }, [ownQaSessions, selectedQaSessionId]);
 
   const realMentorships = useMemo(
     () => mentorships.filter((m) => !m.isTestSession),
@@ -4276,6 +4310,128 @@ export const AdminView: React.FC = () => {
                     )}
                   </button>
                 </div>
+
+                {/* Own Persisted QA Sessions Selector */}
+                <div className="p-3.5 rounded-2xl bg-white border border-[#493447]/15 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h5 className="text-xs font-bold text-[#2D1B4E]">
+                        Sesiones QA guardadas de tu cuenta
+                      </h5>
+                      <p className="text-[11px] text-[#4A3F55]/75">
+                        Selecciona y abre tus sesiones de prueba recuperadas desde PostgreSQL sin crear una nueva.
+                      </p>
+                    </div>
+                    {isQaViewerAuthorized && (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-[#F5F1FB] text-[#2D1B4E] shrink-0">
+                        {ownQaSessions.length} {ownQaSessions.length === 1 ? 'sesión' : 'sesiones'}
+                      </span>
+                    )}
+                  </div>
+
+                  {qaViewerError && (
+                    <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-[11px] font-medium flex items-center gap-2">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{qaViewerError}</span>
+                    </div>
+                  )}
+
+                  {!isQaViewerAuthorized ? (
+                    <p className="text-[11px] text-[#4A3F55]/75">
+                      El visor de sesiones QA solo está disponible para la administradora QA autorizada de company_empresa1_qa.
+                    </p>
+                  ) : ownQaSessions.length === 0 ? (
+                    <p className="text-[11px] text-[#4A3F55]/75">
+                      No hay sesiones QA guardadas disponibles para tu cuenta en company_empresa1_qa.
+                    </p>
+                  ) : (
+                    <>
+                      <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                        {ownQaSessions.map((qaSession) => {
+                          const isSelected = effectiveSelectedQaId === qaSession.id;
+                          const shortId =
+                            qaSession.id.length > 20
+                              ? `${qaSession.id.slice(0, 12)}…${qaSession.id.slice(-6)}`
+                              : qaSession.id;
+                          const messageCount = qaSession.messages?.length ?? 0;
+
+                          return (
+                            <button
+                              key={qaSession.id}
+                              type="button"
+                              onClick={() => {
+                                setSelectedQaSessionId(qaSession.id);
+                                setQaViewerError(null);
+                              }}
+                              className={`w-full p-2.5 rounded-xl border text-left transition-all cursor-pointer flex items-center justify-between gap-2 ${
+                                isSelected
+                                  ? 'bg-[#FFF7EF] border-[#BF3A1B] shadow-xs'
+                                  : 'bg-[#FFF7EF]/30 border-[#493447]/15 hover:border-[#BF3A1B]/40'
+                              }`}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2">
+                                  <span
+                                    className={`text-[10px] font-extrabold px-1.5 py-0.5 rounded shrink-0 ${
+                                      isSelected
+                                        ? 'bg-[#BF3A1B] text-white'
+                                        : 'bg-[#F5F1FB] text-[#2D1B4E]'
+                                    }`}
+                                  >
+                                    E{qaSession.currentStage}
+                                  </span>
+                                  <span className="text-xs font-semibold text-[#2D1B4E] truncate">
+                                    {qaSession.testScenarioLabel ||
+                                      qaSession.title ||
+                                      `Etapa ${qaSession.currentStage} (QA)`}
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-2 mt-1 text-[10px] text-[#4A3F55]/75">
+                                  <span className="font-mono" title={qaSession.id}>
+                                    {shortId}
+                                  </span>
+                                  <span>•</span>
+                                  <span>
+                                    {messageCount} {messageCount === 1 ? 'mensaje' : 'mensajes'}
+                                  </span>
+                                </div>
+                              </div>
+                              <span
+                                className={`text-[10px] font-bold shrink-0 ${
+                                  isSelected ? 'text-[#BF3A1B]' : 'text-[#4A3F55]/60'
+                                }`}
+                              >
+                                {isSelected ? 'Seleccionada' : 'Seleccionar'}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          disabled={!effectiveSelectedQaId}
+                          onClick={() => {
+                            const res = openQaSessionViewer(effectiveSelectedQaId);
+                            if (res.success) {
+                              setQaViewerError(null);
+                              setIsInspectorModalOpen(false);
+                            } else {
+                              setQaViewerError(
+                                res.message || 'No se pudo abrir la sesión QA seleccionada.'
+                              );
+                            }
+                          }}
+                          className="min-h-[38px] px-4 py-2 bg-[#BF3A1B] hover:bg-[#a63216] text-white font-heading font-bold text-xs rounded-xl shadow-xs transition-all cursor-pointer active:scale-95 disabled:opacity-60 flex items-center justify-center gap-1.5"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>Abrir sesión QA seleccionada</span>
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -4286,7 +4442,10 @@ export const AdminView: React.FC = () => {
               </span>
               <button
                 type="button"
-                onClick={() => setIsInspectorModalOpen(false)}
+                onClick={() => {
+                  setQaViewerError(null);
+                  setIsInspectorModalOpen(false);
+                }}
                 className="px-4 py-2 bg-white hover:bg-gray-100 text-[#4A3F55] font-semibold rounded-xl border border-[#493447]/20 transition-colors cursor-pointer"
               >
                 Cerrar

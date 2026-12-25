@@ -1914,6 +1914,12 @@ interface LidactaContextType {
   impersonateUser: (userOrId: string | UserProfile) => void;
   impersonateRole: (role: 'leader' | 'hr') => { success: boolean; message?: string };
   stopImpersonation: () => void;
+  openQaSessionViewer: (mentorshipId: string) => {
+    success: boolean;
+    message?: string;
+    error?: string;
+    mentorship?: MentorshipSession;
+  };
   createTestSessionAtStage: (
     stage: StageNumber,
     stage6Scenario?: ActionPlanExecutionStatus
@@ -2169,6 +2175,99 @@ export function isVerifiedAdminSession(params: {
   sessionUser: UserProfile | null;
 }): boolean {
   return params.isAuthenticated === true && params.sessionUser?.role === 'admin';
+}
+
+export const QA_AUTHORIZED_COMPANY_ID = 'company_empresa1_qa';
+export const QA_AUTHORIZED_ACCOUNT_CLASSIFICATION = 'admin_operational';
+
+export function isAuthorizedQaSessionAdmin(params: {
+  isAuthenticated: boolean;
+  sessionUser: UserProfile | null;
+}): boolean {
+  const { isAuthenticated, sessionUser } = params;
+  return (
+    isAuthenticated === true &&
+    Boolean(sessionUser?.id) &&
+    sessionUser?.role === 'admin' &&
+    sessionUser.companyId === QA_AUTHORIZED_COMPANY_ID &&
+    sessionUser.accountClassification === QA_AUTHORIZED_ACCOUNT_CLASSIFICATION
+  );
+}
+
+export function filterOwnQaMentorships(params: {
+  mentorships: MentorshipSession[];
+  isAuthenticated: boolean;
+  sessionUser: UserProfile | null;
+}): MentorshipSession[] {
+  const { mentorships, isAuthenticated, sessionUser } = params;
+  if (!isAuthorizedQaSessionAdmin({ isAuthenticated, sessionUser })) {
+    return [];
+  }
+  const adminId = sessionUser!.id;
+  return (mentorships || []).filter(
+    (m) =>
+      m.isTestSession === true &&
+      m.leaderId === adminId &&
+      m.companyId === QA_AUTHORIZED_COMPANY_ID
+  );
+}
+
+export function executeSafeOpenQaSessionViewer(params: {
+  mentorshipId: string;
+  isAuthenticated: boolean;
+  sessionUser: UserProfile | null;
+  mentorships: MentorshipSession[];
+  onOpen: (target: MentorshipSession) => void;
+  showToast?: (message: string, type?: 'success' | 'info' | 'warning' | 'error') => void;
+}): {
+  success: boolean;
+  message?: string;
+  error?: string;
+  mentorship?: MentorshipSession;
+} {
+  const { mentorshipId, isAuthenticated, sessionUser, mentorships, onOpen, showToast } = params;
+
+  if (!isAuthorizedQaSessionAdmin({ isAuthenticated, sessionUser })) {
+    const msg =
+      'Acceso denegado: solo la administradora QA autorizada de company_empresa1_qa puede abrir sesiones de prueba.';
+    showToast?.(msg, 'error');
+    return { success: false, error: 'FORBIDDEN_QA_VIEWER', message: msg };
+  }
+
+  const normalizedId = typeof mentorshipId === 'string' ? mentorshipId.trim() : '';
+  if (!normalizedId) {
+    const msg = 'Selecciona una sesión QA válida para abrir.';
+    showToast?.(msg, 'error');
+    return { success: false, error: 'INVALID_MENTORSHIP_ID', message: msg };
+  }
+
+  const target = (mentorships || []).find((m) => m.id === normalizedId);
+  if (!target) {
+    const msg = 'No se encontró la sesión QA seleccionada en los datos recuperados.';
+    showToast?.(msg, 'error');
+    return { success: false, error: 'QA_SESSION_NOT_FOUND', message: msg };
+  }
+
+  if (target.isTestSession !== true) {
+    const msg = 'Operación rechazada: solo se pueden abrir sesiones QA de prueba desde el visor.';
+    showToast?.(msg, 'error');
+    return { success: false, error: 'NOT_A_TEST_SESSION', message: msg };
+  }
+
+  if (target.leaderId !== sessionUser!.id) {
+    const msg = 'Operación rechazada: la sesión QA no pertenece a la administradora autenticada.';
+    showToast?.(msg, 'error');
+    return { success: false, error: 'QA_OWNER_MISMATCH', message: msg };
+  }
+
+  if (target.companyId !== QA_AUTHORIZED_COMPANY_ID) {
+    const msg = 'Operación rechazada: la sesión QA no pertenece a company_empresa1_qa.';
+    showToast?.(msg, 'error');
+    return { success: false, error: 'QA_COMPANY_MISMATCH', message: msg };
+  }
+
+  onOpen(target);
+  return { success: true, mentorship: target };
 }
 
 export function executeSafeInspectorRoleImpersonation(params: {
@@ -3492,6 +3591,38 @@ export const LidactaProvider: React.FC<{ children: React.ReactNode }> = ({ child
       sessionStorage.removeItem(`${STORAGE_KEY_PREFIX}impersonated_user`);
     } catch {}
     showToast('Has regresado al Panel de Administradora.', 'success');
+  };
+
+  const openQaSessionViewer = (
+    mentorshipId: string
+  ): {
+    success: boolean;
+    message?: string;
+    error?: string;
+    mentorship?: MentorshipSession;
+  } => {
+    return executeSafeOpenQaSessionViewer({
+      mentorshipId,
+      isAuthenticated,
+      sessionUser,
+      mentorships,
+      showToast,
+      onOpen: (target) => {
+        setImpersonatedUser(QA_TEST_LEADER_PROFILE);
+        try {
+          sessionStorage.setItem(
+            `${STORAGE_KEY_PREFIX}impersonated_user`,
+            JSON.stringify(QA_TEST_LEADER_PROFILE)
+          );
+        } catch {}
+        activeMentorshipIdRef.current = target.id;
+        setActiveMentorshipIdState(target.id);
+        showToast(
+          `Sesión QA abierta en Etapa ${target.currentStage} (${target.id}).`,
+          'info'
+        );
+      },
+    });
   };
 
   const createTestSessionAtStage = async (
@@ -6760,6 +6891,7 @@ El Equipo de Lidacta`;
         impersonateUser,
         impersonateRole,
         stopImpersonation,
+        openQaSessionViewer,
         createTestSessionAtStage,
         deleteTestSession,
         clearAllTestSessions,
