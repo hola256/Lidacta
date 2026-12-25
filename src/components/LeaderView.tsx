@@ -380,9 +380,72 @@ export function resolveLeaderMessageLabel(
   return 'Líder';
 }
 
+const AUTHORIZED_QA_INSPECTOR_COMPANY_ID = 'company_empresa1_qa';
+
+export function filterLeaderMentorships(params: {
+  mentorships: MentorshipSession[];
+  currentUser: { id: string; role: string; companyId?: string };
+  sessionUser?: {
+    id: string;
+    role: string;
+    companyId?: string;
+    accountClassification?: string;
+  } | null;
+  isAuthenticated?: boolean;
+  isImpersonating: boolean;
+}): MentorshipSession[] {
+  const {
+    mentorships,
+    currentUser,
+    sessionUser,
+    isAuthenticated,
+    isImpersonating,
+  } = params;
+
+  const isQaProfile = isImpersonating && currentUser.id === QA_TEST_LEADER_ID;
+  const isAuthorizedQaAdmin =
+    isAuthenticated === true &&
+    Boolean(sessionUser?.id) &&
+    sessionUser?.role === 'admin' &&
+    sessionUser?.companyId === AUTHORIZED_QA_INSPECTOR_COMPANY_ID &&
+    sessionUser?.accountClassification === 'admin_operational';
+
+  if (isQaProfile) {
+    return mentorships.filter((m) => {
+      if (!m.isTestSession) return false;
+      if (m.leaderId === QA_TEST_LEADER_ID) return true;
+      return (
+        isAuthorizedQaAdmin &&
+        Boolean(sessionUser?.id) &&
+        m.leaderId === sessionUser!.id &&
+        m.companyId === AUTHORIZED_QA_INSPECTOR_COMPANY_ID
+      );
+    });
+  }
+
+  if (isAuthorizedQaAdmin && currentUser.id === sessionUser!.id) {
+    return mentorships.filter(
+      (m) =>
+        Boolean(m.isTestSession) &&
+        m.leaderId === currentUser.id &&
+        m.companyId === AUTHORIZED_QA_INSPECTOR_COMPANY_ID
+    );
+  }
+
+  if (currentUser.role === 'hr') {
+    return [];
+  }
+
+  return mentorships.filter(
+    (m) => m.leaderId === currentUser.id && !m.isTestSession
+  );
+}
+
 export const LeaderView: React.FC = () => {
   const {
     currentUser,
+    sessionUser,
+    isAuthenticated,
     allUsers,
     mentorships,
     activeMentorship,
@@ -402,13 +465,16 @@ export const LeaderView: React.FC = () => {
     deleteTestSession,
   } = useLidacta();
 
-  // Filter mentorships for this leader (QA sessions strictly isolated to QA Inspector profile)
-  const isQaProfile = isImpersonating && currentUser.id === QA_TEST_LEADER_ID;
-  const leaderMentorships = mentorships.filter((m) =>
-    isQaProfile
-      ? m.leaderId === QA_TEST_LEADER_ID && Boolean(m.isTestSession)
-      : m.leaderId === currentUser.id && !m.isTestSession
-  );
+  // Filter mentorships for this leader (QA sessions strictly isolated to QA Inspector profile and authorized QA admin's own sessions)
+  const leaderMentorships = filterLeaderMentorships({
+    mentorships,
+    currentUser,
+    sessionUser: sessionUser as
+      | (typeof sessionUser & { accountClassification?: string })
+      | null,
+    isAuthenticated,
+    isImpersonating,
+  });
 
   const [filterTab, setFilterTab] = useState<'all' | 'active' | 'completed'>('all');
   const [inputText, setInputText] = useState('');
