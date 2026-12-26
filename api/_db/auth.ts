@@ -49,6 +49,12 @@ export interface AuthenticatedSession {
   actor: DbActorContext;
   userEmail: string;
   userName: string;
+  companyName?: string;
+  position?: string | null;
+  area?: string | null;
+  directReports?: number | null;
+  avatarUrl?: string | null;
+  isProfileCompleted?: boolean;
   accountClassification: AccountClassification;
   expiresAt: string;
   absoluteExpiresAt: string;
@@ -248,6 +254,12 @@ interface LoginUserRow {
   status: EntityStatus;
   account_classification: AccountClassification;
   password_hash: string | null;
+  position?: string | null;
+  area?: string | null;
+  direct_reports?: number | null;
+  avatar_url?: string | null;
+  is_profile_completed?: boolean;
+  company_name?: string;
   company_status: EntityStatus;
 }
 
@@ -263,6 +275,12 @@ interface SessionJoinRow {
   email: string;
   name: string;
   account_classification: AccountClassification;
+  position?: string | null;
+  area?: string | null;
+  direct_reports?: number | null;
+  avatar_url?: string | null;
+  is_profile_completed?: boolean;
+  company_name?: string;
   user_status: EntityStatus;
   company_status: EntityStatus;
 }
@@ -373,7 +391,8 @@ export async function loginWithPasswordTx(
   const userRes = await executor.query<LoginUserRow>(
     `SELECT u.id, u.company_id, u.role, u.email, u.name, u.status,
             u.account_classification, u.password_hash,
-            c.status AS company_status
+            u.position, u.area, u.direct_reports, u.avatar_url, u.is_profile_completed,
+            c.name AS company_name, c.status AS company_status
      FROM users u
      JOIN companies c ON c.id = u.company_id
      WHERE LOWER(TRIM(u.email)) = $1`,
@@ -458,6 +477,15 @@ export async function loginWithPasswordTx(
       },
       userEmail: user.email,
       userName: user.name,
+      companyName: user.company_name,
+      position: user.position ?? null,
+      area: user.area ?? null,
+      directReports: user.direct_reports ?? null,
+      avatarUrl: user.avatar_url ?? null,
+      isProfileCompleted:
+        typeof user.is_profile_completed === 'boolean'
+          ? user.is_profile_completed
+          : undefined,
       accountClassification: user.account_classification,
       expiresAt: expiresAt.toISOString(),
       absoluteExpiresAt: absoluteExpiresAt.toISOString(),
@@ -490,7 +518,8 @@ export async function authenticateSessionTx(
     `SELECT s.id AS session_id, s.user_id, s.company_id, s.expires_at,
             s.absolute_expires_at, s.revoked_at, s.last_seen_at,
             u.role, u.email, u.name, u.account_classification,
-            u.status AS user_status, c.status AS company_status
+            u.position, u.area, u.direct_reports, u.avatar_url, u.is_profile_completed,
+            c.name AS company_name, u.status AS user_status, c.status AS company_status
      FROM auth_sessions s
      JOIN users u ON u.id = s.user_id AND u.company_id = s.company_id
      JOIN companies c ON c.id = u.company_id
@@ -562,6 +591,15 @@ export async function authenticateSessionTx(
     },
     userEmail: row.email,
     userName: row.name,
+    companyName: row.company_name,
+    position: row.position ?? null,
+    area: row.area ?? null,
+    directReports: row.direct_reports ?? null,
+    avatarUrl: row.avatar_url ?? null,
+    isProfileCompleted:
+      typeof row.is_profile_completed === 'boolean'
+        ? row.is_profile_completed
+        : undefined,
     accountClassification: row.account_classification,
     expiresAt: effectiveExpiresAt.toISOString(),
     absoluteExpiresAt: absoluteExpiresAt.toISOString(),
