@@ -1,11 +1,22 @@
-import { describe, it, before, after } from 'node:test';
+import { describe, it, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'fs';
-import http from 'http';
+import fs from 'node:fs';
+import http from 'node:http';
 import { app } from '../server';
 import vercelSendHandler from '../api/send';
 import vercelSendEmailHandler from '../api/send-email';
-import vercelNotificationsHandler from '../api/notifications';
+import vercelNotificationsHandler, {
+  resetMemoryNotifications,
+} from '../api/notifications';
+import {
+  CSRF_COOKIE_NAME,
+  SESSION_COOKIE_NAME,
+  sha256Hex,
+} from '../api/_db/auth';
+import type {
+  DbQueryExecutor,
+  DbQueryResult,
+} from '../api/_db/types';
 import {
   QA_TEST_LEADER_ID,
   QA_TEST_LEADER_PROFILE,
@@ -21,8 +32,11 @@ import {
 function createMockRes() {
   let statusCode = 0;
   let jsonBody: any = null;
+  const headers: Record<string, string | string[]> = {};
   const res: any = {
-    setHeader: () => {},
+    setHeader: (name: string, value: string | string[]) => {
+      headers[name.toLowerCase()] = value;
+    },
     status: (code: number) => {
       statusCode = code;
       return {
@@ -41,12 +55,145 @@ function createMockRes() {
   };
   return {
     res,
+    headers,
     getStatus: () => statusCode,
     getJson: () => jsonBody,
   };
 }
 
-describe('Corrección B1: Aislamiento de Asesoría 1:1 en Sesiones QA', () => {
+const FIXED_NOW = new Date('2026-10-15T12:00:00.000Z');
+const TEST_ENV_NO_RESEND: NodeJS.ProcessEnv = {
+  APP_URL: 'https://staging.lidacta.test',
+  ALLOWED_ORIGINS: 'https://staging.lidacta.test',
+};
+
+function createLeaderAdminTestDb() {
+  const leaderSession = 'sess_qa_iso_leader';
+  const leaderCsrf = 'csrf_qa_iso_leader';
+  const adminSession = 'sess_qa_iso_admin';
+  const adminCsrf = 'csrf_qa_iso_admin';
+
+  const db: DbQueryExecutor = {
+    async query<T extends Record<string, unknown> = Record<string, unknown>>(
+      text: string,
+      params: unknown[] = []
+    ): Promise<DbQueryResult<T>> {
+      if (text.includes('FROM auth_sessions s')) {
+        const tokenHash = String(params[0] || '');
+        if (tokenHash === sha256Hex(leaderSession)) {
+          return {
+            rows: [
+              {
+                session_id: 'sid_leader_sofia',
+                user_id: 'user_real_sofia',
+                company_id: 'comp_nexus',
+                expires_at: new Date(FIXED_NOW.getTime() + 86400 * 1000).toISOString(),
+                absolute_expires_at: new Date(FIXED_NOW.getTime() + 7 * 86400 * 1000).toISOString(),
+                revoked_at: null,
+                last_seen_at: FIXED_NOW.toISOString(),
+                role: 'leader',
+                email: 'sofia.ramirez@empresa-real.com',
+                name: 'Sofía Ramírez',
+                account_classification: 'customer',
+                user_status: 'active',
+                company_status: 'active',
+              } as unknown as T,
+            ],
+            rowCount: 1,
+          };
+        }
+        if (tokenHash === sha256Hex(adminSession)) {
+          return {
+            rows: [
+              {
+                session_id: 'sid_admin_tania',
+                user_id: 'user_admin_tania',
+                company_id: 'comp_lidacta_hq',
+                expires_at: new Date(FIXED_NOW.getTime() + 86400 * 1000).toISOString(),
+                absolute_expires_at: new Date(FIXED_NOW.getTime() + 7 * 86400 * 1000).toISOString(),
+                revoked_at: null,
+                last_seen_at: FIXED_NOW.toISOString(),
+                role: 'admin',
+                email: 'hola@lidacta.com',
+                name: 'Tania Padierna',
+                account_classification: 'internal',
+                user_status: 'active',
+                company_status: 'active',
+              } as unknown as T,
+            ],
+            rowCount: 1,
+          };
+        }
+        return { rows: [], rowCount: 0 };
+      }
+      if (text.includes('FROM users u') && text.includes('INNER JOIN companies c')) {
+        return {
+          rows: [
+            {
+              id: 'user_admin_tania',
+              name: 'Tania Padierna',
+              email: 'hola@lidacta.com',
+              whatsapp: '+52 442 330 68 72',
+              company_id: 'comp_lidacta_hq',
+              account_classification: 'admin_operational',
+              is_test_company: false,
+            } as unknown as T,
+          ],
+          rowCount: 1,
+        };
+      }
+      if (text.includes('UPDATE auth_sessions')) {
+        return { rows: [], rowCount: 1 };
+      }
+      if (text.includes('FROM companies WHERE id = $1')) {
+        const companyId = String(params[0] || '');
+        if (companyId === 'comp_nexus') {
+          return {
+            rows: [
+              {
+                id: 'comp_nexus',
+                name: 'Industrias Nexus Automotriz',
+                status: 'active',
+              } as unknown as T,
+            ],
+            rowCount: 1,
+          };
+        }
+        if (companyId === 'comp_lidacta_hq') {
+          return {
+            rows: [
+              {
+                id: 'comp_lidacta_hq',
+                name: 'Lidacta',
+                status: 'active',
+              } as unknown as T,
+            ],
+            rowCount: 1,
+          };
+        }
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  };
+
+  return {
+    db,
+    leaderHeaders: {
+      cookie: `${SESSION_COOKIE_NAME}=${leaderSession}; ${CSRF_COOKIE_NAME}=${leaderCsrf}`,
+      'x-csrf-token': leaderCsrf,
+      origin: 'https://staging.lidacta.test',
+      host: 'staging.lidacta.test',
+    },
+    adminHeaders: {
+      cookie: `${SESSION_COOKIE_NAME}=${adminSession}; ${CSRF_COOKIE_NAME}=${adminCsrf}`,
+      'x-csrf-token': adminCsrf,
+      origin: 'https://staging.lidacta.test',
+      host: 'staging.lidacta.test',
+    },
+  };
+}
+
+describe('Corrección B1 + Etapa 1D: Aislamiento de Asesoría 1:1 en Sesiones QA y cierre de /api/send', () => {
   let server: http.Server;
   let baseUrl = '';
   let originalResendKey: string | undefined;
@@ -57,7 +204,6 @@ describe('Corrección B1: Aislamiento de Asesoría 1:1 en Sesiones QA', () => {
     originalResendKey = process.env.RESEND_API_KEY;
     originalFetch = globalThis.fetch;
 
-    // Intercepta cualquier intento saliente hacia api.resend.com incluso con RESEND_API_KEY configurada
     globalThis.fetch = (async (input: any, init?: any) => {
       const url = typeof input === 'string' ? input : input?.url || '';
       if (url.includes('resend.com')) {
@@ -81,6 +227,10 @@ describe('Corrección B1: Aislamiento de Asesoría 1:1 en Sesiones QA', () => {
     });
   });
 
+  beforeEach(() => {
+    resetMemoryNotifications([]);
+  });
+
   after(async () => {
     globalThis.fetch = originalFetch;
     if (originalResendKey === undefined) {
@@ -93,7 +243,7 @@ describe('Corrección B1: Aislamiento de Asesoría 1:1 en Sesiones QA', () => {
     });
   });
 
-  it('1. Frontend (RequestMentorModal y helpers): bloquea sesiones QA por formulario y nota de voz antes de fetch(/api/send)', () => {
+  it('1. Frontend (RequestMentorModal y helpers): bloquea sesiones QA por formulario y nota de voz y usa exclusivamente requestHumanMentor sin /api/send', () => {
     const qaSession = buildTestSessionForStage(3);
     const realSession = {
       id: 'ment_real_100',
@@ -105,7 +255,6 @@ describe('Corrección B1: Aislamiento de Asesoría 1:1 en Sesiones QA', () => {
       name: 'Carlos Mendoza',
     };
 
-    // Guardias por sesión QA o usuario QA
     assert.equal(isQaMentorContext({ activeMentorship: qaSession, currentUser: realUser }), true);
     assert.equal(isQaMentorContext({ activeMentorship: realSession, currentUser: QA_TEST_LEADER_PROFILE }), true);
     assert.equal(
@@ -130,18 +279,13 @@ describe('Corrección B1: Aislamiento de Asesoría 1:1 en Sesiones QA', () => {
     });
     assert.equal(realGuard.allowed, true);
 
-    // Verifica que RequestMentorModal.tsx bloquea handleSubmit, handleVoiceSendDirect y dispatchRealEmail antes de fetch('/api/send')
     const modalSrc = fs.readFileSync('src/components/RequestMentorModal.tsx', 'utf-8');
-    const fetchIdx = modalSrc.indexOf("fetch('/api/send'");
     const submitIdx = modalSrc.indexOf('const handleSubmit');
     const voiceIdx = modalSrc.indexOf('const handleVoiceSendDirect');
-    const dispatchIdx = modalSrc.indexOf('const dispatchRealEmail');
 
-    assert.ok(fetchIdx > -1 && submitIdx > -1 && voiceIdx > -1 && dispatchIdx > -1);
-    assert.ok(
-      modalSrc.slice(dispatchIdx, fetchIdx).includes('if (isQaSession)'),
-      'dispatchRealEmail debe bloquear QA antes de llamar a fetch(/api/send)'
-    );
+    assert.equal(modalSrc.includes('/api/send'), false, 'RequestMentorModal.tsx no debe invocar /api/send');
+    assert.equal(modalSrc.includes('dispatchRealEmail'), false, 'dispatchRealEmail debe haberse eliminado');
+    assert.ok(submitIdx > -1 && voiceIdx > -1);
     assert.ok(
       modalSrc.slice(submitIdx, submitIdx + 350).includes('if (isQaSession)'),
       'handleSubmit debe bloquear QA al inicio antes de cualquier envío'
@@ -155,13 +299,9 @@ describe('Corrección B1: Aislamiento de Asesoría 1:1 en Sesiones QA', () => {
     assert.ok(modalSrc.includes('qa-mentor-request-blocked'));
   });
 
-  it('2. Backend Express (/api/send y /api/mentor/request): bloquea formulario QA sin enviar correo ni crear notificaciones mentor_request', async () => {
+  it('2. Backend Express: retira /api/send (410) y bloquea formulario QA en /api/mentor/request sin enviar correo ni exponer notificaciones anónimas', async () => {
     process.env.RESEND_API_KEY = 're_test_qa_must_not_send';
     const callsBefore = resendOutboundCalls;
-
-    const notifBeforeRes = await originalFetch(`${baseUrl}/api/notifications`);
-    const notifBeforeData: any = await notifBeforeRes.json();
-    const countBefore = notifBeforeData.notifications.length;
 
     const qaFormPayload = {
       leaderId: QA_TEST_LEADER_ID,
@@ -185,9 +325,9 @@ describe('Corrección B1: Aislamiento de Asesoría 1:1 en Sesiones QA', () => {
     });
     const sendJson: any = await sendRes.json();
 
-    assert.equal(sendRes.status, 403);
+    assert.equal(sendRes.status, 410);
     assert.equal(sendJson.success, false);
-    assert.equal(sendJson.blockedByQa, true);
+    assert.equal(sendJson.error, 'ENDPOINT_GONE');
 
     const mentorReqRes = await originalFetch(`${baseUrl}/api/mentor/request`, {
       method: 'POST',
@@ -199,26 +339,15 @@ describe('Corrección B1: Aislamiento de Asesoría 1:1 en Sesiones QA', () => {
     assert.equal(mentorReqRes.status, 403);
     assert.equal(mentorReqJson.success, false);
     assert.equal(mentorReqJson.blockedByQa, true);
-
-    // Ningún correo real ni notificación mentor_request generada
     assert.equal(resendOutboundCalls, callsBefore, 'No debe invocarse Resend para formulario QA');
 
-    const notifAfterRes = await originalFetch(`${baseUrl}/api/notifications`);
-    const notifAfterData: any = await notifAfterRes.json();
-    assert.equal(notifAfterData.notifications.length, countBefore);
-    assert.equal(
-      notifAfterData.notifications.some((n: any) => n.mentorRequestDetails?.leaderId === QA_TEST_LEADER_ID),
-      false
-    );
+    const anonNotifRes = await originalFetch(`${baseUrl}/api/notifications`);
+    assert.equal(anonNotifRes.status, 401);
   });
 
-  it('3. Backend Express (/api/send y /api/mentor/request): bloquea nota de voz QA incluso sin flag isTestSession explícito (por email/perfil/id QA)', async () => {
+  it('3. Backend Express: bloquea nota de voz QA en /api/mentor/request y mantiene /api/send retirado (410)', async () => {
     process.env.RESEND_API_KEY = 're_test_qa_must_not_send';
     const callsBefore = resendOutboundCalls;
-
-    const notifBeforeRes = await originalFetch(`${baseUrl}/api/notifications`);
-    const notifBeforeData: any = await notifBeforeRes.json();
-    const countBefore = notifBeforeData.notifications.length;
 
     const qaVoicePayload = {
       leaderName: QA_TEST_LEADER_PROFILE.name,
@@ -236,11 +365,7 @@ describe('Corrección B1: Aislamiento de Asesoría 1:1 en Sesiones QA', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(qaVoicePayload),
     });
-    const sendJson: any = await sendRes.json();
-
-    assert.equal(sendRes.status, 403);
-    assert.equal(sendJson.success, false);
-    assert.equal(sendJson.blockedByQa, true);
+    assert.equal(sendRes.status, 410);
 
     const mentorReqRes = await originalFetch(`${baseUrl}/api/mentor/request`, {
       method: 'POST',
@@ -252,39 +377,34 @@ describe('Corrección B1: Aislamiento de Asesoría 1:1 en Sesiones QA', () => {
     assert.equal(mentorReqRes.status, 403);
     assert.equal(mentorReqJson.success, false);
     assert.equal(mentorReqJson.blockedByQa, true);
-
     assert.equal(resendOutboundCalls, callsBefore, 'No debe invocarse Resend para nota de voz QA');
-
-    const notifAfterRes = await originalFetch(`${baseUrl}/api/notifications`);
-    const notifAfterData: any = await notifAfterRes.json();
-    assert.equal(notifAfterData.notifications.length, countBefore);
   });
 
-  it('4. Handlers Vercel (api/send.ts, api/send-email.ts, api/notifications.ts): bloquean sesiones QA y permiten flujos reales', async () => {
+  it('4. Handlers Serverless: api/send.ts responde 410 sin Resend, y api/send-email.ts y api/notifications.ts bloquean QA', async () => {
     process.env.RESEND_API_KEY = 're_test_qa_must_not_send';
     const callsBefore = resendOutboundCalls;
 
-    // A) api/send.ts bloquea QA (formulario y nota de voz)
-    const qaSendMock = createMockRes();
+    // A) api/send.ts retirado (410) incluso con datos reales o QA
+    const retiredSendMock = createMockRes();
     await vercelSendHandler(
       {
         method: 'POST',
+        headers: { origin: 'https://staging.lidacta.test' },
         body: {
-          isTestSession: true,
-          leaderId: QA_TEST_LEADER_ID,
-          leaderName: QA_TEST_LEADER_PROFILE.name,
-          leaderEmail: QA_TEST_LEADER_PROFILE.email,
-          reasonText: 'Prueba QA',
-          isVoiceAudio: true,
+          leaderId: 'user_real_carlos',
+          leaderName: 'Carlos Mendoza',
+          reasonText: 'Ya no debe enviarse aquí',
         },
       },
-      qaSendMock.res
+      retiredSendMock.res,
+      TEST_ENV_NO_RESEND
     );
-    assert.equal(qaSendMock.getStatus(), 403);
-    assert.equal(qaSendMock.getJson().blockedByQa, true);
+    assert.equal(retiredSendMock.getStatus(), 410);
+    assert.equal(retiredSendMock.getJson().success, false);
+    assert.notEqual(retiredSendMock.headers['access-control-allow-origin'], '*');
     assert.equal(resendOutboundCalls, callsBefore);
 
-    // B) api/send-email.ts bloquea QA (p.ej. stage7_final_report o welcome con datos QA)
+    // B) api/send-email.ts bloquea QA
     const qaEmailMock = createMockRes();
     await vercelSendEmailHandler(
       {
@@ -319,60 +439,67 @@ describe('Corrección B1: Aislamiento de Asesoría 1:1 en Sesiones QA', () => {
     assert.equal(qaNotifMock.getStatus(), 403);
     assert.equal(qaNotifMock.getJson().blockedByQa, true);
 
-    // D) Usuario real sigue funcionando en api/send.ts y api/send-email.ts
+    // D) Usuario real autenticado V2 sigue funcionando en api/send-email.ts (sin RESEND_API_KEY) y welcome queda bloqueado
     delete process.env.RESEND_API_KEY;
-    const realSendMock = createMockRes();
-    await vercelSendHandler(
+    const { db, leaderHeaders } = createLeaderAdminTestDb();
+
+    const blockedWelcomeMock = createMockRes();
+    await vercelSendEmailHandler(
       {
         method: 'POST',
+        headers: leaderHeaders,
         body: {
-          leaderId: 'user_carlos_real',
-          isTestSession: false,
-          leaderName: 'Carlos Mendoza',
-          leaderEmail: 'carlos.mendoza@novaretail.com',
-          companyName: 'Retail Nova Grupo Comercial',
-          currentStage: 3,
-          caseTitle: 'Alineación de equipo de piso',
-          reasonText: 'Necesito orientar una conversación con un supervisor.',
-          isVoiceAudio: false,
+          to: 'sofia.ramirez@empresa-real.com',
+          name: 'Sofía Ramírez',
+          type: 'welcome',
         },
       },
-      realSendMock.res
+      blockedWelcomeMock.res,
+      { dbOverride: db, env: TEST_ENV_NO_RESEND, now: FIXED_NOW }
     );
-    assert.equal(realSendMock.getStatus(), 200);
-    assert.equal(realSendMock.getJson().success, true);
+    assert.equal(blockedWelcomeMock.getStatus(), 403);
+    assert.equal(blockedWelcomeMock.getJson().error, 'WELCOME_EMAIL_DISABLED');
 
     const realEmailMock = createMockRes();
     await vercelSendEmailHandler(
       {
         method: 'POST',
+        headers: leaderHeaders,
         body: {
-          to: 'carlos.mendoza@novaretail.com',
-          name: 'Carlos Mendoza',
-          type: 'welcome',
+          to: 'sofia.ramirez@empresa-real.com',
+          leaderId: 'user_real_sofia',
+          name: 'Sofía Ramírez',
+          companyId: 'comp_nexus',
+          companyName: 'Industrias Nexus Automotriz',
+          challengeTitle: 'Seguimiento de liderazgo operativo',
+          type: 'stage7_final_report',
+          report: {
+            detectedStrengths: ['Escucha activa y retroalimentación clara'],
+            stageTwoSkills: ['Comunicación estructurada'],
+            chosenActions: ['Sostener sesión semanal de acuerdos'],
+            stageSixLearnings: ['Reducción de fricción en turno'],
+            recommendationsForAutonomy: ['Consolidar revisión quincenal'],
+          },
         },
       },
-      realEmailMock.res
+      realEmailMock.res,
+      { dbOverride: db, env: TEST_ENV_NO_RESEND, now: FIXED_NOW }
     );
     assert.equal(realEmailMock.getStatus(), 200);
     assert.equal(realEmailMock.getJson().success, true);
+    assert.equal(realEmailMock.getJson().simulated, true);
   });
 
-  it('5. Backend Express: solicitud legítima de un usuario real sigue enviando correo y registrando mentor_request en serverNotifications', async () => {
-    process.env.RESEND_API_KEY = 're_test_real_flow';
+  it('5. Flujo unificado autenticado V2: solicitud real usa solo POST /api/mentor/request con 1 envío de correo y 1 notificación', async () => {
     const callsBefore = resendOutboundCalls;
-
-    const notifBeforeRes = await originalFetch(`${baseUrl}/api/notifications`);
-    const notifBeforeData: any = await notifBeforeRes.json();
-    const countBefore = notifBeforeData.notifications.length;
+    const { db, leaderHeaders, adminHeaders } = createLeaderAdminTestDb();
 
     const realPayload = {
       leaderId: 'user_real_sofia',
-      sessionId: 'ment_real_999',
-      isTestSession: false,
       leaderName: 'Sofía Ramírez',
       leaderEmail: 'sofia.ramirez@empresa-real.com',
       leaderPosition: 'Gerente de Operaciones',
+      companyId: 'comp_nexus',
       companyName: 'Industrias Nexus Automotriz',
       currentStage: 4,
       caseTitle: 'Delegación efectiva en turno vespertino',
@@ -380,36 +507,49 @@ describe('Corrección B1: Aislamiento de Asesoría 1:1 en Sesiones QA', () => {
       isVoiceAudio: false,
     };
 
-    const sendRes = await originalFetch(`${baseUrl}/api/send`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(realPayload),
-    });
-    const sendJson: any = await sendRes.json();
+    const mentorReqMock = createMockRes();
+    await vercelNotificationsHandler(
+      {
+        method: 'POST',
+        url: '/api/mentor/request',
+        query: { __notifRoute: 'mentor_request' },
+        headers: leaderHeaders,
+        body: realPayload,
+      },
+      mentorReqMock.res,
+      {
+        dbOverride: db,
+        env: { ...TEST_ENV_NO_RESEND, RESEND_API_KEY: 're_test_real_flow' },
+        now: FIXED_NOW,
+      }
+    );
 
-    assert.equal(sendRes.status, 200);
-    assert.equal(sendJson.success, true);
-    assert.ok(sendJson.notification);
-    assert.equal(sendJson.notification.type, 'mentor_request');
-    assert.equal(sendJson.notification.mentorRequestDetails.leaderId, 'user_real_sofia');
+    assert.equal(mentorReqMock.getStatus(), 200);
+    assert.equal(mentorReqMock.getJson().success, true);
+    assert.equal(mentorReqMock.getJson().realEmailSent, true);
     assert.equal(resendOutboundCalls, callsBefore + 1);
 
-    const mentorReqRes = await originalFetch(`${baseUrl}/api/mentor/request`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(realPayload),
-    });
-    const mentorReqJson: any = await mentorReqRes.json();
+    const adminListMock = createMockRes();
+    await vercelNotificationsHandler(
+      {
+        method: 'GET',
+        url: '/api/notifications',
+        headers: adminHeaders,
+      },
+      adminListMock.res,
+      { dbOverride: db, env: TEST_ENV_NO_RESEND, now: FIXED_NOW }
+    );
+    assert.equal(adminListMock.getStatus(), 200);
+    assert.equal(adminListMock.getJson().notifications.length, 1);
+    assert.equal(
+      adminListMock.getJson().notifications[0].mentorRequestDetails.leaderId,
+      'user_real_sofia'
+    );
+    assert.equal(
+      adminListMock.getJson().notifications[0].emailSimulated?.to,
+      'hola@lidacta.com, hola@taniapadierna.com'
+    );
 
-    assert.equal(mentorReqRes.status, 200);
-    assert.equal(mentorReqJson.success, true);
-    assert.equal(resendOutboundCalls, callsBefore + 2);
-
-    const notifAfterRes = await originalFetch(`${baseUrl}/api/notifications`);
-    const notifAfterData: any = await notifAfterRes.json();
-    assert.equal(notifAfterData.notifications.length, countBefore + 2);
-
-    // Verifica que isQaRequestPayload no produce falsos positivos incluso con nombres similares reales
     assert.equal(
       isQaRequestPayload({
         leaderId: 'user_laura_real',
