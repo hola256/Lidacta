@@ -2177,6 +2177,93 @@ export function isVerifiedAdminSession(params: {
   return params.isAuthenticated === true && params.sessionUser?.role === 'admin';
 }
 
+export function evaluateIsProfileComplete(params: {
+  currentUser: UserProfile | null | undefined;
+  forceCompletedUserIds?: Record<string, boolean>;
+}): boolean {
+  const { currentUser, forceCompletedUserIds = {} } = params;
+  if (!currentUser) return false;
+  if (currentUser.role === 'admin') return true;
+  if (currentUser.id === QA_TEST_LEADER_ID) return true;
+
+  // 1. Force completed map (triggered when user submits "Guardar Perfil")
+  if (
+    forceCompletedUserIds[currentUser.id] ||
+    (currentUser.email && forceCompletedUserIds[currentUser.email.toLowerCase()])
+  ) {
+    return true;
+  }
+
+  // 2. Direct persistent localStorage flags (saved when user completes profile)
+  try {
+    if (
+      localStorage.getItem(`lidacta_profile_completed_${currentUser.id}`) === 'true' ||
+      (currentUser.email &&
+        localStorage.getItem(`lidacta_profile_completed_${currentUser.email.toLowerCase()}`) === 'true')
+    ) {
+      return true;
+    }
+  } catch {}
+
+  // 3. Demo seed users (Roberto Gómez and Sofía Valenzuela start with completed profiles)
+  if (currentUser.id === 'user_leader_roberto' || currentUser.id === 'user_hr_sofia') {
+    return true;
+  }
+
+  // 4. Carlos Mendoza seed demo check
+  const isCarlos =
+    currentUser.id === 'user_leader_carlos' ||
+    (currentUser.email && currentUser.email.toLowerCase().includes('carlos.mendoza'));
+  if (isCarlos) {
+    try {
+      if (
+        localStorage.getItem('carlosProfileCompleted') === 'true' ||
+        localStorage.getItem(`${STORAGE_KEY_PREFIX}carlosProfileCompleted`) === 'true'
+      ) {
+        return true;
+      }
+    } catch {}
+  }
+
+  // 5. Respect authoritative server flag when true (V2 auth omits whatsapp/birthDate)
+  if (currentUser.isProfileCompleted === true) {
+    return true;
+  }
+
+  // 6. If user has not completed onboarding, strictly return false
+  if (!currentUser.isProfileCompleted && !currentUser.isProfileComplete) {
+    return false;
+  }
+
+  // 7. Preserve complementary non-placeholder validations for legacy/unconfirmed states
+  const cleanPhone = (currentUser.whatsapp || '').trim();
+  const hasRealPhone =
+    cleanPhone !== '' && cleanPhone !== 'Sin especificar' && cleanPhone !== '+52 55 0000 0000';
+  const cleanDate = (currentUser.birthDate || '').trim();
+  const hasRealDate = cleanDate !== '' && cleanDate !== '1990-01-01';
+  const hasCompany = Boolean(
+    currentUser.companyName &&
+      currentUser.companyName.trim() &&
+      currentUser.companyName !== 'Empresa Sin especificar'
+  );
+
+  if (isHumanResourcesRole(currentUser.role)) {
+    return hasCompany && hasRealPhone && hasRealDate;
+  }
+
+  if (currentUser.role === 'leader') {
+    const hasArea = Boolean(currentUser.area && currentUser.area.trim());
+    const hasReports =
+      currentUser.directReports !== undefined &&
+      currentUser.directReports !== null &&
+      !isNaN(Number(currentUser.directReports)) &&
+      Number(currentUser.directReports) >= 0;
+    return hasCompany && hasArea && hasReports && hasRealPhone && hasRealDate;
+  }
+
+  return false;
+}
+
 export const QA_AUTHORIZED_COMPANY_ID = 'company_empresa1_qa';
 export const QA_AUTHORIZED_ACCOUNT_CLASSIFICATION = 'admin_operational';
 
@@ -6302,75 +6389,14 @@ El Equipo de Lidacta`;
     return { success: true };
   };
 
-  const isProfileComplete = useMemo(() => {
-    if (!currentUser) return false;
-    if (currentUser.role === 'admin') return true;
-    if (currentUser.id === QA_TEST_LEADER_ID) return true;
-
-    // 1. Force completed map (triggered when user submits "Guardar Perfil")
-    if (
-      forceCompletedUserIds[currentUser.id] ||
-      (currentUser.email && forceCompletedUserIds[currentUser.email.toLowerCase()])
-    ) {
-      return true;
-    }
-
-    // 2. Direct persistent localStorage flags (saved when user completes profile)
-    try {
-      if (
-        localStorage.getItem(`lidacta_profile_completed_${currentUser.id}`) === 'true' ||
-        (currentUser.email && localStorage.getItem(`lidacta_profile_completed_${currentUser.email.toLowerCase()}`) === 'true')
-      ) {
-        return true;
-      }
-    } catch {}
-
-    // 3. Demo seed users (Roberto Gómez and Sofía Valenzuela start with completed profiles)
-    if (currentUser.id === 'user_leader_roberto' || currentUser.id === 'user_hr_sofia') {
-      return true;
-    }
-
-    // 4. Carlos Mendoza seed demo check
-    const isCarlos = currentUser.id === 'user_leader_carlos' || (currentUser.email && currentUser.email.toLowerCase().includes('carlos.mendoza'));
-    if (isCarlos) {
-      try {
-        if (
-          localStorage.getItem('carlosProfileCompleted') === 'true' ||
-          localStorage.getItem(`${STORAGE_KEY_PREFIX}carlosProfileCompleted`) === 'true'
-        ) {
-          return true;
-        }
-      } catch {}
-    }
-
-    // 5. If user has not completed onboarding, strictly return false
-    if (!currentUser.isProfileCompleted && !currentUser.isProfileComplete) {
-      return false;
-    }
-
-    // 6. Even if marked completed in DB, ensure non-placeholder values
-    const cleanPhone = (currentUser.whatsapp || '').trim();
-    const hasRealPhone = cleanPhone !== '' && cleanPhone !== 'Sin especificar' && cleanPhone !== '+52 55 0000 0000';
-    const cleanDate = (currentUser.birthDate || '').trim();
-    const hasRealDate = cleanDate !== '' && cleanDate !== '1990-01-01';
-    const hasCompany = Boolean(currentUser.companyName && currentUser.companyName.trim() && currentUser.companyName !== 'Empresa Sin especificar');
-
-    if (isHumanResourcesRole(currentUser.role)) {
-      return hasCompany && hasRealPhone && hasRealDate;
-    }
-
-    if (currentUser.role === 'leader') {
-      const hasArea = Boolean(currentUser.area && currentUser.area.trim());
-      const hasReports =
-        currentUser.directReports !== undefined &&
-        currentUser.directReports !== null &&
-        !isNaN(Number(currentUser.directReports)) &&
-        Number(currentUser.directReports) >= 0;
-      return hasCompany && hasArea && hasReports && hasRealPhone && hasRealDate;
-    }
-
-    return false;
-  }, [currentUser, forceCompletedUserIds]);
+  const isProfileComplete = useMemo(
+    () =>
+      evaluateIsProfileComplete({
+        currentUser,
+        forceCompletedUserIds,
+      }),
+    [currentUser, forceCompletedUserIds]
+  );
 
   const completeUserProfile = async (data: {
     name?: string;
