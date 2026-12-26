@@ -1,4 +1,5 @@
-import { UserProfile, FinalFeedbackReport } from '../types/lidacta';
+import { FinalFeedbackReport } from '../types/lidacta';
+import { readCsrfCookie } from './authService';
 import { extractErrorMessage } from '../utils/safeError';
 
 export function extractEmailApiError(
@@ -25,20 +26,6 @@ export function extractEmailApiError(
   return fallback;
 }
 
-export interface EmailServiceOptions {
-  to: string;
-  subject: string;
-  html?: string;
-  text?: string;
-  replyTo?: string;
-  type?: string;
-  userId?: string;
-  name?: string;
-  role?: string;
-  companyName?: string;
-  inviteUrl?: string;
-}
-
 export interface EmailServiceResult {
   success: boolean;
   message?: string;
@@ -47,18 +34,6 @@ export interface EmailServiceResult {
   realSent?: boolean;
   simulated?: boolean;
 }
-
-function getEnvVar(key: string, defaultValue: string): string {
-  try {
-    if (typeof process !== 'undefined' && process?.env && process.env[key]) {
-      return process.env[key]!;
-    }
-  } catch {}
-  return defaultValue;
-}
-
-export const DEFAULT_FROM = getEnvVar('RESEND_FROM_EMAIL', 'Lidacta <notificaciones@taniapadierna.com>');
-export const DEFAULT_REPLY_TO = getEnvVar('RESEND_REPLY_TO', 'hola@lidacta.com');
 
 function getApiBaseUrl(): string {
   if (typeof window !== 'undefined' && window.location) {
@@ -72,9 +47,22 @@ function getApiBaseUrl(): string {
   return 'http://localhost:3000';
 }
 
+function buildAuthenticatedEmailHeaders(
+  explicitCsrfToken?: string | null
+): Record<string, string> {
+  const trimmed =
+    typeof explicitCsrfToken === 'string' ? explicitCsrfToken.trim() : '';
+  const csrfToken = trimmed || readCsrfCookie();
+  return {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+    ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
+  };
+}
+
 /**
  * Servicio Centralizado de Correos Transaccionales Lidacta (Resend).
- * Maneja fallbacks seguros y captura de errores sin interrumpir la creación de usuarios.
+ * Opera únicamente mediante flujos tipados autenticados con sesión V2 y protección CSRF.
  */
 export class EmailService {
   private static instance: EmailService;
@@ -87,150 +75,56 @@ export class EmailService {
   }
 
   /**
-   * Envía un correo de bienvenida oficial con await y try/catch que registra fallos sin detener el registro.
-   */
-  async sendWelcomeEmail(user: Partial<UserProfile>): Promise<EmailServiceResult> {
-    if (!user.email) {
-      return { success: false, error: 'El usuario no tiene correo electrónico válido.' };
-    }
-
-    try {
-      const response = await fetch(`${getApiBaseUrl()}/api/send-email`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify({
-          to: user.email,
-          email: user.email,
-          name: user.name || 'Líder Lidacta',
-          role: user.role || 'leader',
-          companyName: user.companyName || 'Industrias Nexus Automotriz',
-          type: 'welcome',
-          subject: `¡Te damos la bienvenida a Lidacta, ${user.name || 'Líder'}!`,
-          replyTo: 'hola@lidacta.com',
-        }),
-      });
-
-      const data = await response.json().catch(() => ({}));
-      if (response.ok && data.success) {
-        return {
-          success: true,
-          emailId: data.emailId || data.id,
-          realSent: data.realSent ?? true,
-          message: data.message || 'Correo de bienvenida enviado exitosamente.',
-        };
-      }
-
-      const readableError = extractEmailApiError(
-        data,
-        response.status,
-        'Error al despachar correo de bienvenida'
-      );
-      console.error('Resend delivery failed:', readableError);
-      return {
-        success: false,
-        error: readableError,
-      };
-    } catch (error) {
-      console.error('Resend delivery failed:', error);
-      return {
-        success: false,
-        error: extractErrorMessage(error, 'Error de red al entregar correo'),
-      };
-    }
-  }
-
-  /**
-   * Despacho genérico de correo transaccional.
-   */
-  async sendEmail(options: EmailServiceOptions): Promise<EmailServiceResult> {
-    try {
-      const response = await fetch(`${getApiBaseUrl()}/api/send-email`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify({
-          ...options,
-          from: DEFAULT_FROM,
-          replyTo: 'hola@lidacta.com',
-        }),
-      });
-
-      const data = await response.json().catch(() => ({}));
-      if (response.ok && data.success) {
-        return {
-          success: true,
-          emailId: data.emailId || data.id,
-          realSent: data.realSent ?? true,
-          message: data.message,
-        };
-      }
-
-      const readableError = extractEmailApiError(
-        data,
-        response.status,
-        'Error al despachar el correo'
-      );
-      console.error('Resend delivery failed:', readableError);
-      return {
-        success: false,
-        error: readableError,
-      };
-    } catch (error) {
-      console.error('Resend delivery failed:', error);
-      return {
-        success: false,
-        error: extractErrorMessage(error, 'Error de red al entregar correo'),
-      };
-    }
-  }
-
-  /**
    * Envía correo de acompañamiento de Etapa 5 (48 horas) al Líder.
    */
   async sendStage5FollowUp48h(params: {
+    leaderId?: string;
     leaderEmail: string;
     leaderName: string;
+    companyId?: string;
     companyName?: string;
+    mentorshipId?: string;
     challengeTitle?: string;
+    stage5EnteredAt?: string;
     actionPlan?: any;
   }): Promise<EmailServiceResult> {
     try {
       const response = await fetch(`${getApiBaseUrl()}/api/send-email`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
+        credentials: 'include',
+        headers: buildAuthenticatedEmailHeaders(),
         body: JSON.stringify({
-          to: params.leaderEmail,
-          email: params.leaderEmail,
-          name: params.leaderName,
-          companyName: params.companyName,
-          challengeTitle: params.challengeTitle,
-          actionPlan: params.actionPlan,
           type: 'stage5_48h',
-          subject: 'Apoyo continuo para revisar el primer paso de tu compromiso en Lidacta',
-          replyTo: 'hola@lidacta.com',
+          leaderId: params.leaderId,
+          leaderEmail: params.leaderEmail,
+          leaderName: params.leaderName,
+          companyId: params.companyId,
+          companyName: params.companyName,
+          mentorshipId: params.mentorshipId,
+          challengeTitle: params.challengeTitle,
+          stage5EnteredAt: params.stage5EnteredAt,
+          actionPlan: params.actionPlan,
         }),
       });
 
       const data = await response.json().catch(() => ({}));
       if (response.ok && data.success) {
+        const isSimulated = Boolean(data.simulated);
         return {
           success: true,
           emailId: data.emailId || data.id,
-          realSent: data.realSent ?? true,
+          realSent: isSimulated ? false : (data.realSent ?? true),
+          simulated: isSimulated,
           message: data.message || 'Correo de apoyo 48h enviado exitosamente.',
         };
       }
       return {
         success: false,
-        error: extractEmailApiError(data, response.status, 'Error al despachar correo 48h'),
+        error: extractEmailApiError(
+          data,
+          response.status,
+          'Error al despachar correo 48h'
+        ),
       };
     } catch (error) {
       console.error('Error despachando correo 48h:', error);
@@ -242,47 +136,56 @@ export class EmailService {
   }
 
   /**
-   * Envía correo de acompañamiento de Etapa 5 (5 días) al Líder.
+   * Envía correo de seguimiento de Etapa 5 (5 días) al Líder.
    */
   async sendStage5FollowUp5d(params: {
+    leaderId?: string;
     leaderEmail: string;
     leaderName: string;
+    companyId?: string;
     companyName?: string;
+    mentorshipId?: string;
     challengeTitle?: string;
+    stage5EnteredAt?: string;
     actionPlan?: any;
   }): Promise<EmailServiceResult> {
     try {
       const response = await fetch(`${getApiBaseUrl()}/api/send-email`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
+        credentials: 'include',
+        headers: buildAuthenticatedEmailHeaders(),
         body: JSON.stringify({
-          to: params.leaderEmail,
-          email: params.leaderEmail,
-          name: params.leaderName,
-          companyName: params.companyName,
-          challengeTitle: params.challengeTitle,
-          actionPlan: params.actionPlan,
           type: 'stage5_5d',
-          subject: 'Seguimiento de tu plan de acción en Lidacta: consolidando avances hacia la Etapa 6',
-          replyTo: 'hola@lidacta.com',
+          leaderId: params.leaderId,
+          leaderEmail: params.leaderEmail,
+          leaderName: params.leaderName,
+          companyId: params.companyId,
+          companyName: params.companyName,
+          mentorshipId: params.mentorshipId,
+          challengeTitle: params.challengeTitle,
+          stage5EnteredAt: params.stage5EnteredAt,
+          actionPlan: params.actionPlan,
         }),
       });
 
       const data = await response.json().catch(() => ({}));
       if (response.ok && data.success) {
+        const isSimulated = Boolean(data.simulated);
         return {
           success: true,
           emailId: data.emailId || data.id,
-          realSent: data.realSent ?? true,
+          realSent: isSimulated ? false : (data.realSent ?? true),
+          simulated: isSimulated,
           message: data.message || 'Correo de seguimiento 5d enviado exitosamente.',
         };
       }
       return {
         success: false,
-        error: extractEmailApiError(data, response.status, 'Error al despachar correo 5d'),
+        error: extractEmailApiError(
+          data,
+          response.status,
+          'Error al despachar correo 5d'
+        ),
       };
     } catch (error) {
       console.error('Error despachando correo 5d:', error);
@@ -297,55 +200,65 @@ export class EmailService {
    * Envía alerta de inactividad (Día 8) a la Administradora (hola@lidacta.com).
    */
   async sendStage5InactivityAlertToAdmin(params: {
+    leaderId?: string;
     leaderEmail: string;
     leaderName: string;
+    companyId?: string;
     companyName?: string;
+    mentorshipId?: string;
     challengeTitle?: string;
     leaderPosition?: string;
     leaderArea?: string;
     leaderWhatsapp?: string;
     lastActiveAt?: string;
     lastActiveFormatted?: string;
+    stage5EnteredAt?: string;
     actionPlan?: any;
   }): Promise<EmailServiceResult> {
     try {
       const response = await fetch(`${getApiBaseUrl()}/api/send-email`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
+        credentials: 'include',
+        headers: buildAuthenticatedEmailHeaders(),
         body: JSON.stringify({
-          to: 'hola@lidacta.com',
-          email: 'hola@lidacta.com',
+          type: 'stage5_inactivity_admin',
+          leaderId: params.leaderId,
           leaderEmail: params.leaderEmail,
           leaderName: params.leaderName,
+          companyId: params.companyId,
           companyName: params.companyName,
+          mentorshipId: params.mentorshipId,
           challengeTitle: params.challengeTitle,
           leaderPosition: params.leaderPosition,
           leaderArea: params.leaderArea,
           leaderWhatsapp: params.leaderWhatsapp,
           lastActiveAt: params.lastActiveAt,
           lastActiveFormatted: params.lastActiveFormatted,
+          stage5EnteredAt: params.stage5EnteredAt,
           actionPlan: params.actionPlan,
-          type: 'stage5_inactivity_admin',
-          subject: `🚨 Alerta de Inactividad (Día 8): ${params.leaderName} (${params.companyName || 'Empresa'}) sin avances en Etapa 5`,
-          replyTo: params.leaderEmail || 'hola@lidacta.com',
         }),
       });
 
       const data = await response.json().catch(() => ({}));
       if (response.ok && data.success) {
+        const isSimulated = Boolean(data.simulated);
         return {
           success: true,
           emailId: data.emailId || data.id,
-          realSent: data.realSent ?? true,
-          message: data.message || 'Alerta de inactividad Día 8 enviada a Administradora.',
+          realSent: isSimulated ? false : (data.realSent ?? true),
+          simulated: isSimulated,
+          message:
+            data.message ||
+            'Alerta de inactividad Día 8 enviada a Administradora.',
         };
       }
       return {
         success: false,
-        error: extractEmailApiError(data, response.status, 'Error al enviar alerta Día 8'),
+        error: extractEmailApiError(
+          data,
+          response.status,
+          'Error al enviar alerta Día 8'
+        ),
       };
     } catch (error) {
       console.error('Error despachando alerta Día 8 a Administradora:', error);
@@ -360,8 +273,10 @@ export class EmailService {
    * Envía alerta de límite terapéutico a la Administradora (hola@lidacta.com).
    */
   async sendTherapeuticAlert(params: {
+    leaderId?: string;
     leaderEmail?: string;
     leaderName: string;
+    companyId?: string;
     companyName?: string;
     currentStage?: number;
     stageName?: string;
@@ -371,38 +286,42 @@ export class EmailService {
     try {
       const response = await fetch(`${getApiBaseUrl()}/api/send-email`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
+        credentials: 'include',
+        headers: buildAuthenticatedEmailHeaders(),
         body: JSON.stringify({
-          to: 'hola@lidacta.com',
-          email: 'hola@lidacta.com',
+          type: 'therapeutic_alert',
+          leaderId: params.leaderId,
           leaderEmail: params.leaderEmail,
           leaderName: params.leaderName,
-          companyName: params.companyName || 'Industrias Nexus Automotriz',
+          companyId: params.companyId,
+          companyName: params.companyName || 'Empresa',
           currentStage: params.currentStage || 1,
           stageName: params.stageName || 'Etapa 1',
           dateTimeFormatted: params.dateTimeFormatted,
           contextSummary: params.contextSummary,
-          type: 'therapeutic_alert',
-          subject: '[ALERTA LIDACTA] Detección de Caso con Naturaleza Terapéutica',
-          replyTo: params.leaderEmail || 'hola@lidacta.com',
         }),
       });
 
       const data = await response.json().catch(() => ({}));
       if (response.ok && data.success) {
+        const isSimulated = Boolean(data.simulated);
         return {
           success: true,
           emailId: data.emailId || data.id,
-          realSent: data.realSent ?? true,
-          message: data.message || 'Alerta de límite terapéutico enviada a Administradora.',
+          realSent: isSimulated ? false : (data.realSent ?? true),
+          simulated: isSimulated,
+          message:
+            data.message ||
+            'Alerta de límite terapéutico enviada a Administradora.',
         };
       }
       return {
         success: false,
-        error: extractEmailApiError(data, response.status, 'Error al enviar alerta terapéutica'),
+        error: extractEmailApiError(
+          data,
+          response.status,
+          'Error al enviar alerta terapéutica'
+        ),
       };
     } catch (error) {
       console.error('Error despachando alerta terapéutica a Administradora:', error);
@@ -417,11 +336,15 @@ export class EmailService {
    * Envía el Reporte de Retroalimentación de Liderazgo y Autonomía (Etapa 7) al Líder vía Resend.
    */
   async sendFinalFeedbackReport(params: {
+    leaderId?: string;
     leaderEmail: string;
     leaderName: string;
+    companyId?: string;
     companyName?: string;
+    mentorshipId?: string;
     challengeTitle?: string;
     report: FinalFeedbackReport;
+    csrfToken?: string | null;
   }): Promise<EmailServiceResult> {
     const cleanEmail = (params.leaderEmail || '').trim().toLowerCase();
     if (!cleanEmail || !cleanEmail.includes('@')) {
@@ -434,22 +357,18 @@ export class EmailService {
     try {
       const response = await fetch(`${getApiBaseUrl()}/api/send-email`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
+        credentials: 'include',
+        headers: buildAuthenticatedEmailHeaders(params.csrfToken),
         body: JSON.stringify({
-          to: cleanEmail,
-          email: cleanEmail,
+          type: 'stage7_final_report',
+          leaderId: params.leaderId,
           leaderEmail: cleanEmail,
-          name: params.leaderName,
           leaderName: params.leaderName,
+          companyId: params.companyId,
           companyName: params.companyName,
+          mentorshipId: params.mentorshipId,
           challengeTitle: params.challengeTitle,
           report: params.report,
-          type: 'stage7_final_report',
-          subject: `Tu Reporte de Retroalimentación de Liderazgo y Autonomía - Lidacta: ${params.leaderName}`,
-          replyTo: 'hola@lidacta.com',
         }),
       });
 
@@ -461,7 +380,9 @@ export class EmailService {
           emailId: data.emailId || data.id,
           realSent: isSimulated ? false : (data.realSent ?? true),
           simulated: isSimulated,
-          message: data.message || 'Reporte final de Etapa 7 enviado exitosamente vía Resend.',
+          message:
+            data.message ||
+            'Reporte final de Etapa 7 enviado exitosamente vía Resend.',
         };
       }
 

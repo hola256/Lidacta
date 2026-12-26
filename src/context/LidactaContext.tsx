@@ -5030,6 +5030,7 @@ El Equipo de Lidacta`;
     inFlightFinalReportEmailRef.current.add(caseId);
 
     try {
+      const authGuard = assertAuthenticatedMentorshipWriter();
       const result = await emailService.sendFinalFeedbackReport({
         leaderId: leaderUser?.id || targetMentorship.leaderId,
         leaderEmail,
@@ -5039,6 +5040,7 @@ El Equipo de Lidacta`;
         mentorshipId: targetMentorship.id,
         challengeTitle,
         report,
+        csrfToken: authGuard.csrfToken,
       });
 
       if (result.success) {
