@@ -13,6 +13,7 @@ import {
   SESSION_COOKIE_NAME,
   sha256Hex,
 } from '../api/_db/auth';
+import type { MentorRequestDbRow } from '../api/_db/notificationSecurity';
 import type {
   DbQueryExecutor,
   DbQueryResult,
@@ -72,6 +73,8 @@ function createLeaderAdminTestDb() {
   const leaderCsrf = 'csrf_qa_iso_leader';
   const adminSession = 'sess_qa_iso_admin';
   const adminCsrf = 'csrf_qa_iso_admin';
+  const mentorRequests: MentorRequestDbRow[] = [];
+  const dbCallLog: string[] = [];
 
   const db: DbQueryExecutor = {
     async query<T extends Record<string, unknown> = Record<string, unknown>>(
@@ -145,6 +148,91 @@ function createLeaderAdminTestDb() {
       if (text.includes('UPDATE auth_sessions')) {
         return { rows: [], rowCount: 1 };
       }
+      if (text.includes('INSERT INTO public.mentor_requests')) {
+        dbCallLog.push('INSERT');
+        const row: MentorRequestDbRow = {
+          id: String(params[0]),
+          leader_id: String(params[1]),
+          company_id: String(params[2]),
+          recipient_user_id: String(params[3]),
+          leader_name: String(params[4]),
+          leader_email: String(params[5]),
+          leader_whatsapp: params[6] === null ? null : String(params[6]),
+          leader_position: String(params[7]),
+          company_name: String(params[8]),
+          current_stage: Number(params[9]),
+          stage_name: String(params[10]),
+          case_title: String(params[11]),
+          reason_text: String(params[12]),
+          is_voice_audio: Boolean(params[13]),
+          status: 'pendiente',
+          admin_notes: null,
+          is_read: false,
+          email_from: String(params[14]),
+          email_to: String(params[15]),
+          email_reply_to: String(params[16]),
+          email_subject: String(params[17]),
+          email_body_text: String(params[18]),
+          email_status: 'pending',
+          email_sent: false,
+          email_sent_at: null,
+          email_provider_id: null,
+          email_error: null,
+          whatsapp_url_generated: Boolean(params[19]),
+          created_at: String(params[20]),
+          updated_at: String(params[20]),
+        };
+        mentorRequests.push(row);
+        return { rows: [{ ...row } as unknown as T], rowCount: 1 };
+      }
+      if (
+        text.includes('UPDATE public.mentor_requests') &&
+        text.includes('SET email_status')
+      ) {
+        dbCallLog.push('UPDATE_EMAIL');
+        const target = mentorRequests.find((r) => r.id === String(params[6]));
+        if (!target) return { rows: [], rowCount: 0 };
+        target.email_status = String(params[0]);
+        target.email_sent = Boolean(params[1]);
+        target.email_sent_at = params[2] === null ? null : String(params[2]);
+        target.email_provider_id = params[3] === null ? null : String(params[3]);
+        target.email_error = params[4] === null ? null : String(params[4]);
+        target.updated_at = String(params[5]);
+        assert.equal(target.email_sent === true, target.email_status === 'sent');
+        if (target.email_sent) {
+          assert.ok(target.email_sent_at && target.email_provider_id);
+        }
+        return { rows: [{ ...target } as unknown as T], rowCount: 1 };
+      }
+      if (
+        text.includes('UPDATE public.mentor_requests') &&
+        text.includes('SET status')
+      ) {
+        dbCallLog.push('UPDATE_STATUS');
+        const target = mentorRequests.find((r) => r.id === String(params[4]));
+        if (!target) return { rows: [], rowCount: 0 };
+        target.status = String(params[0]);
+        if (Boolean(params[1])) {
+          target.admin_notes = params[2] === null ? null : String(params[2]);
+        }
+        target.updated_at = String(params[3]);
+        return { rows: [{ ...target } as unknown as T], rowCount: 1 };
+      }
+      if (text.includes('FROM public.mentor_requests')) {
+        dbCallLog.push('SELECT');
+        const filtered = text.includes('WHERE company_id = $1')
+          ? mentorRequests.filter((r) => r.company_id === String(params[0]))
+          : [...mentorRequests];
+        filtered.sort(
+          (a, b) =>
+            new Date(String(b.created_at)).getTime() -
+            new Date(String(a.created_at)).getTime()
+        );
+        return {
+          rows: filtered.map((r) => ({ ...r } as unknown as T)),
+          rowCount: filtered.length,
+        };
+      }
       if (text.includes('FROM companies WHERE id = $1')) {
         const companyId = String(params[0] || '');
         if (companyId === 'comp_nexus') {
@@ -178,6 +266,8 @@ function createLeaderAdminTestDb() {
 
   return {
     db,
+    mentorRequests,
+    dbCallLog,
     leaderHeaders: {
       cookie: `${SESSION_COOKIE_NAME}=${leaderSession}; ${CSRF_COOKIE_NAME}=${leaderCsrf}`,
       'x-csrf-token': leaderCsrf,
@@ -492,7 +582,8 @@ describe('Corrección B1 + Etapa 1D: Aislamiento de Asesoría 1:1 en Sesiones QA
 
   it('5. Flujo unificado autenticado V2: solicitud real usa solo POST /api/mentor/request con 1 envío de correo y 1 notificación', async () => {
     const callsBefore = resendOutboundCalls;
-    const { db, leaderHeaders, adminHeaders } = createLeaderAdminTestDb();
+    const { db, mentorRequests, dbCallLog, leaderHeaders, adminHeaders } =
+      createLeaderAdminTestDb();
 
     const realPayload = {
       leaderId: 'user_real_sofia',
@@ -528,7 +619,14 @@ describe('Corrección B1 + Etapa 1D: Aislamiento de Asesoría 1:1 en Sesiones QA
     assert.equal(mentorReqMock.getJson().success, true);
     assert.equal(mentorReqMock.getJson().realEmailSent, true);
     assert.equal(resendOutboundCalls, callsBefore + 1);
+    assert.ok(dbCallLog.indexOf('INSERT') !== -1);
+    assert.ok(dbCallLog.indexOf('UPDATE_EMAIL') > dbCallLog.indexOf('INSERT'));
+    assert.equal(mentorRequests.length, 1);
+    assert.equal(mentorRequests[0].email_status, 'sent');
+    assert.equal(mentorRequests[0].email_sent, true);
+    assert.ok(mentorRequests[0].email_provider_id);
 
+    resetMemoryNotifications([]);
     const adminListMock = createMockRes();
     await vercelNotificationsHandler(
       {

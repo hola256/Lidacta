@@ -1,177 +1,64 @@
-// Vercel Serverless Function for /api/notifications
-// Self-contained QA isolation guard to avoid ERR_MODULE_NOT_FOUND in Vercel Node ESM runtime
+import {
+  handleProtectedNotificationsRoute,
+  type StoredNotificationRecord,
+} from './_db/notificationSecurity.js';
+import type { DbQueryExecutor } from './_db/types.js';
 
-const QA_LEADER_ID = 'user_qa_leader';
-const QA_LEADER_EMAIL = 'laura.qa@prueba-lidacta.local';
-const QA_EMAIL_DOMAIN = '@prueba-lidacta.local';
-const QA_SESSION_ID_PREFIX = 'ment_qa_';
-const QA_LEADER_NAME = 'Laura Méndez (Líder QA)';
-
-function isQaRequestPayload(payload: any): { isQa: boolean; reason?: string } {
-  if (!payload || typeof payload !== 'object') {
-    return { isQa: false };
-  }
-
-  if (payload.isTestSession === true || payload.isTestSession === 'true') {
-    return { isQa: true, reason: 'isTestSession' };
-  }
-
-  const candidateIds = [
-    payload.leaderId,
-    payload.userId,
-    payload.mentorRequestDetails?.leaderId,
-  ];
-  if (candidateIds.some((id) => typeof id === 'string' && id.trim() === QA_LEADER_ID)) {
-    return { isQa: true, reason: 'QA_TEST_LEADER_ID' };
-  }
-
-  const candidateSessionIds = [
-    payload.sessionId,
-    payload.mentorshipId,
-    payload.caseId,
-    payload.mentorRequestDetails?.sessionId,
-  ];
-  if (
-    candidateSessionIds.some(
-      (sid) => typeof sid === 'string' && sid.trim().startsWith(QA_SESSION_ID_PREFIX)
-    )
-  ) {
-    return { isQa: true, reason: 'ment_qa_sessionId' };
-  }
-
-  const candidateEmails = [
-    payload.leaderEmail,
-    payload.email,
-    payload.to,
-    payload.mentorRequestDetails?.leaderEmail,
-  ];
-  for (const rawEmail of candidateEmails) {
-    if (typeof rawEmail === 'string') {
-      const normalized = rawEmail.trim().toLowerCase();
-      if (normalized === QA_LEADER_EMAIL || normalized.endsWith(QA_EMAIL_DOMAIN)) {
-        return { isQa: true, reason: 'qa_email' };
-      }
-    }
-  }
-
-  const candidateNames = [
-    payload.leaderName,
-    payload.name,
-    payload.mentorRequestDetails?.leaderName,
-  ];
-  if (candidateNames.some((n) => typeof n === 'string' && n.trim() === QA_LEADER_NAME)) {
-    return { isQa: true, reason: 'qa_leader_name' };
-  }
-
-  return { isQa: false };
-}
-
-interface ServerNotificationItem {
-  id: string;
-  recipientRole: string;
-  recipientUserId?: string;
-  companyId?: string;
-  title: string;
-  message: string;
-  type: string;
-  createdAt: string;
-  read: boolean;
-  mentorRequestDetails?: any;
-}
-
-const DEFAULT_NOTIFICATIONS: ServerNotificationItem[] = [
-  {
-    id: 'notif_init_1',
-    recipientRole: 'admin',
-    companyId: 'comp_nexus',
-    title: 'Solicitud de Asesoría 1:1 Recibida',
-    message: 'Roberto Gómez (Líder en Industrias Nexus) solicitó acompañamiento directo en Etapa 5.',
-    type: 'mentor_request',
-    createdAt: new Date().toISOString(),
-    read: false,
-    mentorRequestDetails: {
-      status: 'pending',
-      leaderName: 'Roberto Gómez',
-      leaderEmail: 'roberto.gomez@nexus-auto.com',
-      companyName: 'Industrias Nexus Automotriz',
-      caseTitle: 'Falta de involucramiento del equipo en los estándares 5S de la línea',
-      stage: 5,
-    },
-  },
-];
-
-let memoryNotifications: ServerNotificationItem[] = [...DEFAULT_NOTIFICATIONS];
-
+// Vercel Serverless Function for /api/notifications, /api/notifications/status, and /api/mentor/request
 export const maxDuration = 60; // 60 segundos de timeout
 
-export default async function handler(req: any, res: any) {
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
+const DEFAULT_NOTIFICATIONS: StoredNotificationRecord[] = [];
 
-  if (req.method === 'OPTIONS') {
-    return res.status(200).end();
-  }
+let memoryNotifications: StoredNotificationRecord[] = [];
 
-  let body = req.body;
-  if (typeof body === 'string') {
-    try {
-      body = JSON.parse(body);
-    } catch {}
-  }
+export interface NotificationsHandlerRuntimeDeps {
+  dbOverride?: DbQueryExecutor;
+  env?: NodeJS.ProcessEnv;
+  now?: Date;
+  adminProfile?: { name?: string; email?: string; whatsapp?: string };
+}
 
-  if (req.method === 'GET') {
-    return res.status(200).json({
-      success: true,
-      notifications: memoryNotifications,
-    });
-  }
+export function resolveNotificationRouteKind(
+  req: any
+): 'notifications' | 'status' | 'mentor_request' {
+  const rawQueryRoute = req?.query?.__notifRoute;
+  const queryRoute = Array.isArray(rawQueryRoute)
+    ? rawQueryRoute[0]
+    : rawQueryRoute;
 
-  if (req.method === 'POST') {
-    const qaCheck = isQaRequestPayload(body);
-    if (qaCheck.isQa) {
-      return res.status(403).json({
-        success: false,
-        blockedByQa: true,
-        message: 'Notificación bloqueada por aislamiento de sesiones QA.',
-      });
-    }
+  if (queryRoute === 'status') return 'status';
+  if (queryRoute === 'mentor_request') return 'mentor_request';
 
-    if (body.notificationId && body.status) {
-      memoryNotifications = memoryNotifications.map((n) => {
-        if (n.id === body.notificationId && n.mentorRequestDetails) {
-          return {
-            ...n,
-            mentorRequestDetails: {
-              ...n.mentorRequestDetails,
-              status: body.status || n.mentorRequestDetails.status,
-              adminNotes: body.notes !== undefined ? body.notes : n.mentorRequestDetails.adminNotes,
-            },
-          };
-        }
-        return n;
-      });
-      return res.status(200).json({ success: true, notifications: memoryNotifications });
-    }
+  const urlPath = String(req?.url || '')
+    .split('?')[0]
+    .toLowerCase();
+  if (urlPath.endsWith('/notifications/status')) return 'status';
+  if (urlPath.endsWith('/mentor/request')) return 'mentor_request';
+  return 'notifications';
+}
 
-    if (body.title && body.message) {
-      const newNotif: ServerNotificationItem = {
-        id: `notif_${Date.now()}`,
-        recipientRole: body.recipientRole || 'admin',
-        recipientUserId: body.recipientUserId,
-        companyId: body.companyId,
-        title: body.title,
-        message: body.message,
-        type: body.type || 'info',
-        createdAt: new Date().toISOString(),
-        read: false,
-        mentorRequestDetails: body.mentorRequestDetails,
-      };
-      memoryNotifications.unshift(newNotif);
-      return res.status(201).json({ success: true, notification: newNotif, notifications: memoryNotifications });
-    }
-  }
+export function resetMemoryNotifications(
+  seed: StoredNotificationRecord[] = DEFAULT_NOTIFICATIONS
+): void {
+  memoryNotifications = seed.map((item) => ({ ...item }));
+}
 
-  return res.status(200).json({ success: true, notifications: memoryNotifications });
+export default async function handler(
+  req: any,
+  res: any,
+  runtimeDeps?: NotificationsHandlerRuntimeDeps
+) {
+  return handleProtectedNotificationsRoute({
+    req,
+    res,
+    routeKind: resolveNotificationRouteKind(req),
+    getNotifications: () => memoryNotifications,
+    setNotifications: (next) => {
+      memoryNotifications = next;
+    },
+    adminProfile: runtimeDeps?.adminProfile,
+    dbOverride: runtimeDeps?.dbOverride,
+    env: runtimeDeps?.env,
+    now: runtimeDeps?.now,
+  });
 }

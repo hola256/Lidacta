@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Resend } from 'resend';
 import { normalizeEmail, type AuthenticatedSession } from './auth.js';
 import {
@@ -137,6 +138,350 @@ export async function resolveOperationalAdminTx(
   }
 
   return candidates[0];
+}
+
+export interface MentorRequestDbRow extends Record<string, unknown> {
+  id: string;
+  leader_id: string;
+  company_id: string;
+  recipient_user_id: string;
+  leader_name: string;
+  leader_email: string;
+  leader_whatsapp: string | null;
+  leader_position: string;
+  company_name: string;
+  current_stage: number;
+  stage_name: string;
+  case_title: string;
+  reason_text: string;
+  is_voice_audio: boolean;
+  status: string;
+  admin_notes: string | null;
+  is_read: boolean;
+  email_from: string | null;
+  email_to: string;
+  email_reply_to: string | null;
+  email_subject: string;
+  email_body_text: string;
+  email_status: 'pending' | 'sent' | 'failed' | 'skipped' | string;
+  email_sent: boolean;
+  email_sent_at: string | Date | null;
+  email_provider_id: string | null;
+  email_error: string | null;
+  whatsapp_url_generated: boolean;
+  created_at: string | Date;
+  updated_at: string | Date;
+}
+
+const MENTOR_REQUEST_SELECT_COLUMNS = `
+  id, leader_id, company_id, recipient_user_id,
+  leader_name, leader_email, leader_whatsapp, leader_position,
+  company_name, current_stage, stage_name, case_title,
+  reason_text, is_voice_audio,
+  status, admin_notes, is_read,
+  email_from, email_to, email_reply_to, email_subject, email_body_text,
+  email_status, email_sent, email_sent_at, email_provider_id, email_error,
+  whatsapp_url_generated, created_at, updated_at
+`;
+
+function toIsoTimestamp(value: string | Date | null | undefined): string {
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime())
+      ? new Date().toISOString()
+      : value.toISOString();
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = new Date(value);
+    if (!Number.isNaN(parsed.getTime())) {
+      return parsed.toISOString();
+    }
+  }
+  return new Date().toISOString();
+}
+
+export function mapMentorRequestRowToNotification(
+  row: MentorRequestDbRow
+): StoredNotificationRecord {
+  const createdAtIso = toIsoTimestamp(row.created_at);
+  const currentStage = Number(row.current_stage) || 1;
+  return {
+    id: String(row.id),
+    recipientRole: 'admin',
+    recipientUserId: String(row.recipient_user_id),
+    companyId: String(row.company_id),
+    title: `🚨 Solicitud de Asesoría 1:1: ${row.leader_name} (Etapa ${currentStage})`,
+    message: `${row.leader_name} (${row.company_name}) ha solicitado atención directiva para el caso "${row.case_title}". Motivo: "${row.reason_text}"`,
+    type: 'mentor_request',
+    timestamp: createdAtIso,
+    createdAt: createdAtIso,
+    read: Boolean(row.is_read),
+    emailSimulated: {
+      from: row.email_from ?? undefined,
+      to: String(row.email_to),
+      replyTo: row.email_reply_to ?? undefined,
+      subject: String(row.email_subject),
+      bodyText: String(row.email_body_text),
+      realEmailSent: Boolean(row.email_sent),
+      realEmailId: row.email_provider_id ?? undefined,
+    },
+    mentorRequestDetails: {
+      leaderId: String(row.leader_id),
+      leaderName: String(row.leader_name),
+      leaderEmail: String(row.leader_email),
+      leaderWhatsapp: row.leader_whatsapp ?? '',
+      leaderPosition: String(row.leader_position),
+      companyName: String(row.company_name),
+      currentStage,
+      stageName: String(row.stage_name),
+      caseTitle: String(row.case_title),
+      reasonText: String(row.reason_text),
+      isVoiceAudio: Boolean(row.is_voice_audio),
+      status: String(row.status),
+      whatsappSent: Boolean(row.whatsapp_url_generated),
+      emailSent: Boolean(row.email_sent),
+      adminNotes: row.admin_notes ?? undefined,
+    },
+  };
+}
+
+export async function insertMentorRequestTx(
+  executor: DbQueryExecutor,
+  params: {
+    id: string;
+    leaderId: string;
+    companyId: string;
+    recipientUserId: string;
+    leaderName: string;
+    leaderEmail: string;
+    leaderWhatsapp: string | null;
+    leaderPosition: string;
+    companyName: string;
+    currentStage: number;
+    stageName: string;
+    caseTitle: string;
+    reasonText: string;
+    isVoiceAudio: boolean;
+    emailFrom: string;
+    emailTo: string;
+    emailReplyTo: string;
+    emailSubject: string;
+    emailBodyText: string;
+    whatsappUrlGenerated: boolean;
+    createdAt: string;
+  }
+): Promise<MentorRequestDbRow> {
+  const res = await executor.query<MentorRequestDbRow>(
+    `INSERT INTO public.mentor_requests (
+       id, leader_id, company_id, recipient_user_id,
+       leader_name, leader_email, leader_whatsapp, leader_position,
+       company_name, current_stage, stage_name, case_title,
+       reason_text, is_voice_audio,
+       status, is_read,
+       email_from, email_to, email_reply_to, email_subject, email_body_text,
+       email_status, email_sent, whatsapp_url_generated,
+       created_at, updated_at
+     ) VALUES (
+       $1, $2, $3, $4,
+       $5, $6, $7, $8,
+       $9, $10, $11, $12,
+       $13, $14,
+       'pendiente', FALSE,
+       $15, $16, $17, $18, $19,
+       'pending', FALSE, $20,
+       $21, $21
+     )
+     RETURNING ${MENTOR_REQUEST_SELECT_COLUMNS}`,
+    [
+      params.id,
+      params.leaderId,
+      params.companyId,
+      params.recipientUserId,
+      params.leaderName,
+      params.leaderEmail,
+      params.leaderWhatsapp,
+      params.leaderPosition,
+      params.companyName,
+      params.currentStage,
+      params.stageName,
+      params.caseTitle,
+      params.reasonText,
+      params.isVoiceAudio,
+      params.emailFrom,
+      params.emailTo,
+      params.emailReplyTo,
+      params.emailSubject,
+      params.emailBodyText,
+      params.whatsappUrlGenerated,
+      params.createdAt,
+    ]
+  );
+
+  if (!res.rows[0]) {
+    throw new Error('No se pudo persistir la solicitud de mentoría en PostgreSQL.');
+  }
+  return res.rows[0];
+}
+
+export async function updateMentorRequestEmailResultTx(
+  executor: DbQueryExecutor,
+  params: {
+    id: string;
+    emailStatus: 'sent' | 'failed' | 'skipped';
+    emailSent: boolean;
+    emailSentAt: string | null;
+    emailProviderId: string | null;
+    emailError: string | null;
+    updatedAt: string;
+  }
+): Promise<MentorRequestDbRow> {
+  const res = await executor.query<MentorRequestDbRow>(
+    `UPDATE public.mentor_requests
+     SET email_status = $1,
+         email_sent = $2,
+         email_sent_at = $3,
+         email_provider_id = $4,
+         email_error = $5,
+         updated_at = $6
+     WHERE id = $7
+     RETURNING ${MENTOR_REQUEST_SELECT_COLUMNS}`,
+    [
+      params.emailStatus,
+      params.emailSent,
+      params.emailSentAt,
+      params.emailProviderId,
+      params.emailError,
+      params.updatedAt,
+      params.id,
+    ]
+  );
+
+  if (!res.rows[0]) {
+    throw new Error('No se encontró la solicitud de mentoría al actualizar el resultado de correo.');
+  }
+  return res.rows[0];
+}
+
+export async function listMentorRequestsForAdminTx(
+  executor: DbQueryExecutor,
+  requestedCompanyId?: string | null
+): Promise<StoredNotificationRecord[]> {
+  const cleanCompanyId = requestedCompanyId?.trim() || null;
+  const res = cleanCompanyId
+    ? await executor.query<MentorRequestDbRow>(
+        `SELECT ${MENTOR_REQUEST_SELECT_COLUMNS}
+         FROM public.mentor_requests
+         WHERE company_id = $1
+         ORDER BY created_at DESC`,
+        [cleanCompanyId]
+      )
+    : await executor.query<MentorRequestDbRow>(
+        `SELECT ${MENTOR_REQUEST_SELECT_COLUMNS}
+         FROM public.mentor_requests
+         ORDER BY created_at DESC`
+      );
+
+  return res.rows.map(mapMentorRequestRowToNotification);
+}
+
+export async function updateMentorRequestStatusTx(
+  executor: DbQueryExecutor,
+  params: {
+    actor: DbActorContext;
+    rawBody: Record<string, unknown>;
+    isExplicitStatusRoute: boolean;
+    now: Date;
+  }
+): Promise<StoredNotificationRecord> {
+  const { actor, rawBody, isExplicitStatusRoute, now } = params;
+
+  if (actor.role !== 'admin') {
+    throw new RbacPolicyError(
+      403,
+      'FORBIDDEN_ROLE',
+      'Solo la administradora autenticada puede actualizar el estatus de solicitudes de mentoría.'
+    );
+  }
+
+  for (const [key, value] of Object.entries(rawBody)) {
+    if (value === undefined) continue;
+    if (FORBIDDEN_STATUS_PRIVILEGED_KEYS.has(key)) {
+      throw new RbacPolicyError(
+        403,
+        'FORBIDDEN_PRIVILEGED_FIELD',
+        `No está permitido enviar el campo privilegiado "${key}".`
+      );
+    }
+    if (!ALLOWED_STATUS_UPDATE_KEYS.has(key)) {
+      throw new RbacPolicyError(
+        403,
+        'FORBIDDEN_ARBITRARY_FIELD',
+        `El campo "${key}" no está permitido en la actualización de estatus.`
+      );
+    }
+  }
+
+  if (isExplicitStatusRoute && ('title' in rawBody || 'message' in rawBody)) {
+    throw new RbacPolicyError(
+      403,
+      'NOTIFICATION_CREATION_DISABLED',
+      NOTIFICATION_POLICY_RESPONSES.NOTIFICATION_CREATION_DISABLED.message
+    );
+  }
+
+  const notificationId =
+    typeof rawBody.notificationId === 'string'
+      ? rawBody.notificationId.trim()
+      : '';
+  if (!notificationId) {
+    throw new RbacPolicyError(
+      400,
+      'NOTIFICATION_ID_REQUIRED',
+      'El identificador notificationId es obligatorio.'
+    );
+  }
+
+  const requestedStatus =
+    typeof rawBody.status === 'string' ? rawBody.status.trim() : '';
+  if (!VALID_MENTOR_STATUSES.has(requestedStatus as MentorRequestStatus)) {
+    throw new RbacPolicyError(
+      400,
+      'INVALID_NOTIFICATION_STATUS',
+      'El estatus debe ser "pendiente", "contactado" o "atendido".'
+    );
+  }
+
+  const hasNotes = rawBody.notes !== undefined;
+  const nextNotes = hasNotes
+    ? rawBody.notes === null
+      ? null
+      : String(rawBody.notes).slice(0, 2000)
+    : null;
+
+  const res = await executor.query<MentorRequestDbRow>(
+    `UPDATE public.mentor_requests
+     SET status = $1,
+         admin_notes = CASE WHEN $2::boolean THEN $3 ELSE admin_notes END,
+         updated_at = $4
+     WHERE id = $5
+     RETURNING ${MENTOR_REQUEST_SELECT_COLUMNS}`,
+    [
+      requestedStatus,
+      hasNotes,
+      nextNotes,
+      now.toISOString(),
+      notificationId,
+    ]
+  );
+
+  if (!res.rows[0]) {
+    throw new RbacPolicyError(
+      404,
+      'NOTIFICATION_NOT_FOUND',
+      'Solicitud de notificación no encontrada.'
+    );
+  }
+
+  return mapMentorRequestRowToNotification(res.rows[0]);
 }
 
 export const QA_LEADER_ID = 'user_qa_leader';
@@ -730,7 +1075,7 @@ export async function createAuthenticatedMentorRequestNotification(params: {
   const targetAdminWhatsapp = resolvedAdmin.whatsapp || '';
 
   const timestamp = now.toISOString();
-  const requestId = `req_mentor_${now.getTime()}`;
+  const requestId = `req_mentor_${now.getTime()}_${crypto.randomBytes(4).toString('hex')}`;
 
   const cleanPhone = targetAdminWhatsapp.replace(/\D/g, '');
   const waText = encodeURIComponent(
@@ -783,9 +1128,41 @@ export async function createAuthenticatedMentorRequestNotification(params: {
   const replyToEmail = env.RESEND_REPLY_TO || 'hola@lidacta.com';
   const currentResendKey = env.RESEND_API_KEY?.trim();
 
+  // 1. Registrar primero la solicitud en PostgreSQL (email_status='pending', email_sent=FALSE).
+  // Si la persistencia falla, no se envía el correo ni se reporta éxito.
+  const insertedRow = await withSupabaseTransaction(
+    (tx) =>
+      insertMentorRequestTx(tx, {
+        id: requestId,
+        leaderId,
+        companyId,
+        recipientUserId: targetAdminUserId,
+        leaderName,
+        leaderEmail,
+        leaderWhatsapp: leaderWhatsapp || null,
+        leaderPosition,
+        companyName,
+        currentStage,
+        stageName,
+        caseTitle,
+        reasonText,
+        isVoiceAudio,
+        emailFrom: fromEmail,
+        emailTo: targetAdminEmailLabel,
+        emailReplyTo: replyToEmail,
+        emailSubject,
+        emailBodyText: emailTextBody,
+        whatsappUrlGenerated: Boolean(whatsappUrl),
+        createdAt: timestamp,
+      }),
+    params.dbOverride
+  );
+
   let realEmailSent = false;
   let realEmailId: string | undefined;
   let realEmailError: string | undefined;
+  let emailStatus: 'sent' | 'failed' | 'skipped' = 'skipped';
+  let emailSentAt: string | null = null;
 
   if (currentResendKey || params.resendClient) {
     const emailHtmlBody = `
@@ -831,56 +1208,44 @@ export async function createAuthenticatedMentorRequestNotification(params: {
       if (resendRes.data?.id) {
         realEmailSent = true;
         realEmailId = resendRes.data.id;
+        emailStatus = 'sent';
+        emailSentAt = new Date().toISOString();
       } else if (resendRes.error) {
+        emailStatus = 'failed';
         realEmailError = resendRes.error.message;
+      } else {
+        emailStatus = 'failed';
+        realEmailError = 'El proveedor de correo no devolvió un identificador de envío.';
       }
     } catch (err: any) {
+      emailStatus = 'failed';
       realEmailError = err?.message || 'Error sending via Resend';
     }
   } else {
+    emailStatus = 'skipped';
     realEmailError =
       'Servicio de correo automático no disponible en este entorno (RESEND_API_KEY no configurada).';
   }
 
-  const notification: StoredNotificationRecord = {
-    id: requestId,
-    recipientRole: 'admin',
-    recipientUserId: targetAdminUserId,
-    companyId,
-    title: `🚨 Solicitud de Asesoría 1:1: ${leaderName} (Etapa ${currentStage})`,
-    message: `${leaderName} (${companyName}) ha solicitado hablar con ${targetAdminName} para el caso "${caseTitle}". Motivo: "${reasonText}"`,
-    type: 'mentor_request',
-    timestamp,
-    read: false,
-    emailSimulated: {
-      from: fromEmail,
-      to: targetAdminEmailLabel,
-      replyTo: replyToEmail,
-      subject: emailSubject,
-      bodyText: emailTextBody,
-      realEmailSent,
-      realEmailId,
-    },
-    mentorRequestDetails: {
-      leaderId,
-      leaderName,
-      leaderEmail,
-      leaderWhatsapp,
-      leaderPosition,
-      companyName,
-      currentStage,
-      stageName,
-      caseTitle,
-      reasonText,
-      isVoiceAudio,
-      status: 'pendiente',
-      whatsappSent: Boolean(whatsappUrl),
-      emailSent: realEmailSent,
-    },
-  };
+  // 2. Actualizar en PostgreSQL el resultado real del envío y sus metadatos.
+  const updatedRow = await withSupabaseTransaction(
+    (tx) =>
+      updateMentorRequestEmailResultTx(tx, {
+        id: insertedRow.id,
+        emailStatus,
+        emailSent: realEmailSent,
+        emailSentAt,
+        emailProviderId: realEmailId ?? null,
+        emailError: realEmailError ?? null,
+        updatedAt: new Date().toISOString(),
+      }),
+    params.dbOverride
+  );
+
+  const notification = mapMentorRequestRowToNotification(updatedRow);
 
   return {
-    requestId,
+    requestId: notification.id,
     whatsappUrl,
     notification,
     realEmailSent,
@@ -982,8 +1347,36 @@ export async function handleProtectedNotificationsRoute(
 
     if (routeKind === 'notifications' && req.method === 'GET') {
       const requestedCompanyId = getQueryCompanyId(req);
+      const nonMentorMemory = ctx
+        .getNotifications()
+        .filter((n) => n.type !== 'mentor_request');
+
+      if (actor.role === 'admin') {
+        const persistedMentorRequests = await withSupabaseTransaction(
+          (tx) => listMentorRequestsForAdminTx(tx, requestedCompanyId),
+          ctx.dbOverride
+        );
+        const visibleOther = filterAndSanitizeNotificationsForActor(
+          nonMentorMemory,
+          actor,
+          requestedCompanyId
+        );
+        const merged = [
+          ...persistedMentorRequests.map((n) => toSafeNotificationDto(n, actor)),
+          ...visibleOther,
+        ].sort(
+          (a, b) =>
+            new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+        );
+        return res.status(200).json({
+          success: true,
+          notifications: merged,
+        });
+      }
+
+      // Líderes y RH jamás consultan ni reciben filas de public.mentor_requests
       const visible = filterAndSanitizeNotificationsForActor(
-        ctx.getNotifications(),
+        nonMentorMemory,
         actor,
         requestedCompanyId
       );
@@ -1003,9 +1396,6 @@ export async function handleProtectedNotificationsRoute(
         env,
         now: ctx.now,
       });
-
-      const current = ctx.getNotifications();
-      ctx.setNotifications([result.notification, ...current]);
 
       return res.status(200).json({
         success: true,
@@ -1037,23 +1427,39 @@ export async function handleProtectedNotificationsRoute(
       }
     }
 
-    const { updated, notifications: nextNotifications } =
-      applyValidatedNotificationStatusUpdate({
-        actor,
-        notifications: ctx.getNotifications(),
-        rawBody: body,
-        isExplicitStatusRoute: routeKind === 'status',
-      });
+    const { updated, persistedMentorRequests } = await withSupabaseTransaction(
+      async (tx) => {
+        const updatedRecord = await updateMentorRequestStatusTx(tx, {
+          actor,
+          rawBody: body,
+          isExplicitStatusRoute: routeKind === 'status',
+          now: ctx.now ?? new Date(),
+        });
+        const allPersisted = await listMentorRequestsForAdminTx(tx);
+        return {
+          updated: updatedRecord,
+          persistedMentorRequests: allPersisted,
+        };
+      },
+      ctx.dbOverride
+    );
 
-    ctx.setNotifications(nextNotifications);
+    const visibleOther = filterAndSanitizeNotificationsForActor(
+      ctx.getNotifications().filter((n) => n.type !== 'mentor_request'),
+      actor
+    );
+    const merged = [
+      ...persistedMentorRequests.map((n) => toSafeNotificationDto(n, actor)),
+      ...visibleOther,
+    ].sort(
+      (a, b) =>
+        new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+    );
 
     return res.status(200).json({
       success: true,
       notification: toSafeNotificationDto(updated, actor),
-      notifications: filterAndSanitizeNotificationsForActor(
-        nextNotifications,
-        actor
-      ),
+      notifications: merged,
     });
   } catch (error) {
     if (sendLegacySecurityError(res, error)) {

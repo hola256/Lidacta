@@ -12,7 +12,10 @@ import notificationsHandler, {
   resetMemoryNotifications,
   resolveNotificationRouteKind,
 } from '../api/notifications';
-import type { StoredNotificationRecord } from '../api/_db/notificationSecurity';
+import type {
+  MentorRequestDbRow,
+  StoredNotificationRecord,
+} from '../api/_db/notificationSecurity';
 import { app } from '../server';
 import {
   shouldPollNotifications,
@@ -169,9 +172,135 @@ function createInMemoryAuthDb(initialUsers: SimUserRow[]) {
       if (text.includes('UPDATE auth_sessions')) {
         return { rows: [], rowCount: 1 };
       }
+      if (text.includes('INSERT INTO public.mentor_requests')) {
+        dbCallLog.push('INSERT');
+        const row: MentorRequestDbRow = {
+          id: String(params[0]),
+          leader_id: String(params[1]),
+          company_id: String(params[2]),
+          recipient_user_id: String(params[3]),
+          leader_name: String(params[4]),
+          leader_email: String(params[5]),
+          leader_whatsapp: params[6] === null ? null : String(params[6]),
+          leader_position: String(params[7]),
+          company_name: String(params[8]),
+          current_stage: Number(params[9]),
+          stage_name: String(params[10]),
+          case_title: String(params[11]),
+          reason_text: String(params[12]),
+          is_voice_audio: Boolean(params[13]),
+          status: 'pendiente',
+          admin_notes: null,
+          is_read: false,
+          email_from: String(params[14]),
+          email_to: String(params[15]),
+          email_reply_to: String(params[16]),
+          email_subject: String(params[17]),
+          email_body_text: String(params[18]),
+          email_status: 'pending',
+          email_sent: false,
+          email_sent_at: null,
+          email_provider_id: null,
+          email_error: null,
+          whatsapp_url_generated: Boolean(params[19]),
+          created_at: String(params[20]),
+          updated_at: String(params[20]),
+        };
+        mentorRequests.push(row);
+        return { rows: [{ ...row } as unknown as T], rowCount: 1 };
+      }
+      if (
+        text.includes('UPDATE public.mentor_requests') &&
+        text.includes('SET email_status')
+      ) {
+        dbCallLog.push('UPDATE_EMAIL');
+        const target = mentorRequests.find((r) => r.id === String(params[6]));
+        if (!target) return { rows: [], rowCount: 0 };
+        target.email_status = String(params[0]);
+        target.email_sent = Boolean(params[1]);
+        target.email_sent_at = params[2] === null ? null : String(params[2]);
+        target.email_provider_id = params[3] === null ? null : String(params[3]);
+        target.email_error = params[4] === null ? null : String(params[4]);
+        target.updated_at = String(params[5]);
+        assert.equal(target.email_sent === true, target.email_status === 'sent');
+        if (target.email_sent) {
+          assert.ok(target.email_sent_at && target.email_provider_id);
+        }
+        return { rows: [{ ...target } as unknown as T], rowCount: 1 };
+      }
+      if (
+        text.includes('UPDATE public.mentor_requests') &&
+        text.includes('SET status')
+      ) {
+        dbCallLog.push('UPDATE_STATUS');
+        const target = mentorRequests.find((r) => r.id === String(params[4]));
+        if (!target) return { rows: [], rowCount: 0 };
+        target.status = String(params[0]);
+        if (Boolean(params[1])) {
+          target.admin_notes = params[2] === null ? null : String(params[2]);
+        }
+        target.updated_at = String(params[3]);
+        return { rows: [{ ...target } as unknown as T], rowCount: 1 };
+      }
+      if (text.includes('FROM public.mentor_requests')) {
+        dbCallLog.push('SELECT');
+        const filtered = text.includes('WHERE company_id = $1')
+          ? mentorRequests.filter((r) => r.company_id === String(params[0]))
+          : [...mentorRequests];
+        filtered.sort(
+          (a, b) =>
+            new Date(String(b.created_at)).getTime() -
+            new Date(String(a.created_at)).getTime()
+        );
+        return {
+          rows: filtered.map((r) => ({ ...r } as unknown as T)),
+          rowCount: filtered.length,
+        };
+      }
       return { rows: [], rowCount: 0 };
     },
   };
+
+  const dbCallLog: string[] = [];
+  const mentorRequests: MentorRequestDbRow[] = SEED_NOTIFICATIONS.filter(
+    (n) => n.type === 'mentor_request'
+  ).map((n) => ({
+    id: n.id,
+    leader_id: String(n.mentorRequestDetails?.leaderId || ''),
+    company_id: String(n.companyId || ''),
+    recipient_user_id: String(n.recipientUserId || 'user_admin_tania'),
+    leader_name: String(n.mentorRequestDetails?.leaderName || 'Líder'),
+    leader_email: String(n.mentorRequestDetails?.leaderEmail || ''),
+    leader_whatsapp: n.mentorRequestDetails?.leaderWhatsapp || null,
+    leader_position: String(
+      n.mentorRequestDetails?.leaderPosition || 'Líder de Equipo'
+    ),
+    company_name: String(n.mentorRequestDetails?.companyName || 'Empresa'),
+    current_stage: Number(n.mentorRequestDetails?.currentStage || 1),
+    stage_name: String(
+      n.mentorRequestDetails?.stageName ||
+        `Etapa ${n.mentorRequestDetails?.currentStage || 1}`
+    ),
+    case_title: String(n.mentorRequestDetails?.caseTitle || n.title),
+    reason_text: String(n.mentorRequestDetails?.reasonText || n.message),
+    is_voice_audio: Boolean(n.mentorRequestDetails?.isVoiceAudio),
+    status: String(n.mentorRequestDetails?.status || 'pendiente'),
+    admin_notes: n.mentorRequestDetails?.adminNotes ?? null,
+    is_read: Boolean(n.read),
+    email_from: n.emailSimulated?.from ?? null,
+    email_to: String(n.emailSimulated?.to || 'hola@lidacta.com, hola@taniapadierna.com'),
+    email_reply_to: n.emailSimulated?.replyTo ?? null,
+    email_subject: String(n.emailSimulated?.subject || n.title),
+    email_body_text: String(n.emailSimulated?.bodyText || n.message),
+    email_status: n.emailSimulated?.realEmailSent ? 'sent' : 'skipped',
+    email_sent: Boolean(n.emailSimulated?.realEmailSent),
+    email_sent_at: n.emailSimulated?.realEmailSent ? String(n.timestamp) : null,
+    email_provider_id: n.emailSimulated?.realEmailId ?? null,
+    email_error: null,
+    whatsapp_url_generated: Boolean(n.mentorRequestDetails?.whatsappSent),
+    created_at: String(n.timestamp),
+    updated_at: String(n.timestamp),
+  }));
 
   function headersFor(
     userId: string,
@@ -198,7 +327,7 @@ function createInMemoryAuthDb(initialUsers: SimUserRow[]) {
     if (target) target.revoked_at = FIXED_NOW.toISOString();
   }
 
-  return { db, headersFor, revokeSession };
+  return { db, headersFor, revokeSession, mentorRequests, dbCallLog };
 }
 
 const TEST_USERS: SimUserRow[] = [
@@ -547,7 +676,7 @@ describe('Etapa 1C — Cierre de seguridad de notificaciones y solicitudes de me
     );
     assert.equal(adminRes.state.statusCode, 200);
     const adminIds = (adminRes.state.body.notifications as StoredNotificationRecord[]).map((n) => n.id);
-    assert.deepEqual(adminIds, ['notif_mentor_nexus_1', 'notif_mentor_nova_1']);
+    assert.deepEqual(adminIds, ['notif_mentor_nova_1', 'notif_mentor_nexus_1']);
     assert.ok(adminRes.state.body.notifications[0].emailSimulated);
     assert.ok(adminRes.state.body.notifications[0].mentorRequestDetails);
 
@@ -723,10 +852,37 @@ describe('Etapa 1C — Cierre de seguridad de notificaciones y solicitudes de me
       validStatusRes.state.body?.notification?.mentorRequestDetails?.adminNotes,
       'Sesión completada el martes'
     );
+
+    // Al cambiar estatus sin enviar notes, se preservan las notas existentes en PostgreSQL
+    const keepNotesRes = createMockRes();
+    await notificationsHandler(
+      {
+        method: 'POST',
+        url: '/api/notifications/status',
+        query: { __notifRoute: 'status' },
+        headers: headersFor('user_admin_tania'),
+        body: {
+          notificationId: 'notif_mentor_nova_1',
+          status: 'contactado',
+        },
+      },
+      keepNotesRes.res,
+      { dbOverride: db, env: TEST_ENV, now: FIXED_NOW }
+    );
+    assert.equal(keepNotesRes.state.statusCode, 200);
+    assert.equal(
+      keepNotesRes.state.body?.notification?.mentorRequestDetails?.status,
+      'contactado'
+    );
+    assert.equal(
+      keepNotesRes.state.body?.notification?.mentorRequestDetails?.adminNotes,
+      'Sesión completada el martes'
+    );
   });
 
   it('Protege POST /api/mentor/request contra roles no permitidos, spoofing, campos privilegiados y QA (Decisión 3)', async () => {
-    const { db, headersFor } = createInMemoryAuthDb(TEST_USERS);
+    const { db, headersFor, mentorRequests, dbCallLog } =
+      createInMemoryAuthDb(TEST_USERS);
 
     // Admin y HR no pueden crear solicitudes de mentoría
     for (const actorId of ['user_admin_tania', 'user_hr_nova']) {
@@ -888,6 +1044,108 @@ describe('Etapa 1C — Cierre de seguridad de notificaciones y solicitudes de me
       created.emailSimulated?.to,
       'hola@lidacta.com, hola@taniapadierna.com'
     );
+
+    // Persistencia previa al envío/actualización de correo y recuperación tras reiniciar memoria
+    const insertIdx = dbCallLog.indexOf('INSERT');
+    const updateEmailIdx = dbCallLog.indexOf('UPDATE_EMAIL');
+    assert.ok(insertIdx !== -1 && updateEmailIdx > insertIdx);
+    const storedRow = mentorRequests.find(
+      (r) => r.id === okRes.state.body.requestId
+    );
+    assert.ok(storedRow);
+    assert.equal(storedRow?.email_status, 'skipped');
+    assert.equal(storedRow?.email_sent, false);
+
+    resetMemoryNotifications([]);
+    const afterResetCheck = createMockRes();
+    await notificationsHandler(
+      {
+        method: 'GET',
+        url: '/api/notifications?companyId=comp_nova',
+        query: { companyId: 'comp_nova' },
+        headers: headersFor('user_admin_tania'),
+      },
+      afterResetCheck.res,
+      { dbOverride: db, env: TEST_ENV, now: FIXED_NOW }
+    );
+    assert.equal(afterResetCheck.state.statusCode, 200);
+    assert.ok(
+      (afterResetCheck.state.body.notifications as StoredNotificationRecord[]).some(
+        (n) => n.id === okRes.state.body.requestId
+      )
+    );
+
+    // Resiliencia ante fallo de Resend: la solicitud permanece guardada con email_status='failed'
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ message: 'Resend outage simulated' }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    try {
+      const failEmailCallStart = dbCallLog.length;
+      const resendFailRes = createMockRes();
+      await notificationsHandler(
+        {
+          method: 'POST',
+          url: '/api/mentor/request',
+          query: { __notifRoute: 'mentor_request' },
+          headers: headersFor('user_leader_nova'),
+          body: {
+            leaderId: 'user_leader_nova',
+            companyId: 'comp_nova',
+            currentStage: 4,
+            caseTitle: 'Revisión tras error de correo',
+            reasonText: 'La solicitud debe conservarse aunque falle Resend.',
+            isVoiceAudio: false,
+          },
+        },
+        resendFailRes.res,
+        {
+          dbOverride: db,
+          env: { ...TEST_ENV, RESEND_API_KEY: 're_test_simulated_failure' },
+          now: FIXED_NOW,
+        }
+      );
+      assert.equal(resendFailRes.state.statusCode, 200);
+      assert.equal(resendFailRes.state.body.success, true);
+      assert.equal(resendFailRes.state.body.realEmailSent, false);
+      const failId = String(resendFailRes.state.body.requestId);
+      const failOps = dbCallLog.slice(failEmailCallStart);
+      assert.ok(
+        failOps.indexOf('INSERT') !== -1 &&
+          failOps.indexOf('UPDATE_EMAIL') > failOps.indexOf('INSERT')
+      );
+      const failedRow = mentorRequests.find((r) => r.id === failId);
+      assert.ok(failedRow);
+      assert.equal(failedRow?.email_status, 'failed');
+      assert.equal(failedRow?.email_sent, false);
+      assert.equal(failedRow?.email_sent_at, null);
+      assert.equal(failedRow?.email_provider_id, null);
+      assert.ok(failedRow?.email_error && failedRow.email_error.length > 0);
+
+      resetMemoryNotifications([]);
+      const recoverFailedCheck = createMockRes();
+      await notificationsHandler(
+        {
+          method: 'GET',
+          url: '/api/notifications?companyId=comp_nova',
+          query: { companyId: 'comp_nova' },
+          headers: headersFor('user_admin_tania'),
+        },
+        recoverFailedCheck.res,
+        { dbOverride: db, env: TEST_ENV, now: FIXED_NOW }
+      );
+      assert.equal(recoverFailedCheck.state.statusCode, 200);
+      assert.ok(
+        (
+          recoverFailedCheck.state.body
+            .notifications as StoredNotificationRecord[]
+        ).some((n) => n.id === failId)
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it('Aplica guardas de frontend para polling, filtrado por rol/empresa y ausencia de falsos éxitos', () => {
