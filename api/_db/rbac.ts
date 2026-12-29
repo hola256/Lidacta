@@ -123,7 +123,8 @@ function toBirthDateIso(val: string | Date | null | undefined): string | null | 
 
 function mapSafeUserDto(
   row: UserDirectoryRow,
-  actorUserId?: string
+  actorUserId?: string,
+  options?: { allowWhatsapp?: boolean }
 ): SafeUserDirectoryDto {
   const isSelf = Boolean(actorUserId && row.id === actorUserId);
   const dto: SafeUserDirectoryDto = {
@@ -148,14 +149,12 @@ function mapSafeUserDto(
   if (row.avatar_url !== undefined) {
     dto.avatarUrl = row.avatar_url;
   }
-  // Never expose birth_date or whatsapp of other users in directory listing
-  if (isSelf) {
-    if (row.birth_date !== undefined) {
-      dto.birthDate = toBirthDateIso(row.birth_date) ?? null;
-    }
-    if (row.whatsapp !== undefined) {
-      dto.whatsapp = row.whatsapp;
-    }
+  // Never expose birth_date of other users; whatsapp only for self or admin role
+  if (isSelf && row.birth_date !== undefined) {
+    dto.birthDate = toBirthDateIso(row.birth_date) ?? null;
+  }
+  if ((isSelf || options?.allowWhatsapp === true) && row.whatsapp !== undefined) {
+    dto.whatsapp = row.whatsapp;
   }
 
   return dto;
@@ -210,14 +209,16 @@ export async function listUsersForActorTx(
                 u.account_classification, u.position, u.area, u.direct_reports, u.avatar_url,
                 u.is_profile_completed,
                 CASE WHEN u.id = $2 THEN u.birth_date ELSE NULL END AS birth_date,
-                CASE WHEN u.id = $2 THEN u.whatsapp ELSE NULL END AS whatsapp
+                u.whatsapp
          FROM users u
          JOIN companies c ON c.id = u.company_id
          WHERE u.company_id = $1
          ORDER BY u.created_at ASC`,
         [cleanRequested, actor.userId]
       );
-      return res.rows.map((r) => mapSafeUserDto(r, actor.userId));
+      return res.rows.map((r) =>
+        mapSafeUserDto(r, actor.userId, { allowWhatsapp: true })
+      );
     }
 
     const res = await executor.query<UserDirectoryRow>(
@@ -225,13 +226,15 @@ export async function listUsersForActorTx(
               u.account_classification, u.position, u.area, u.direct_reports, u.avatar_url,
               u.is_profile_completed,
               CASE WHEN u.id = $1 THEN u.birth_date ELSE NULL END AS birth_date,
-              CASE WHEN u.id = $1 THEN u.whatsapp ELSE NULL END AS whatsapp
+              u.whatsapp
        FROM users u
        JOIN companies c ON c.id = u.company_id
        ORDER BY u.created_at ASC`,
       [actor.userId]
     );
-    return res.rows.map((r) => mapSafeUserDto(r, actor.userId));
+    return res.rows.map((r) =>
+      mapSafeUserDto(r, actor.userId, { allowWhatsapp: true })
+    );
   }
 
   const companyId = resolveScopedCompanyId(actor, requestedCompanyId);

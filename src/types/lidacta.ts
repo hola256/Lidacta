@@ -16,6 +16,7 @@ export interface UserProfile {
   isProfileCompleted?: boolean;
   isProfileComplete?: boolean;
   status?: 'active' | 'inactive';
+  accountClassification?: string;
   password?: string;
   createdAt: string;
   updatedAt?: string;
@@ -24,6 +25,10 @@ export interface UserProfile {
 export interface CompanyContext {
   id: string;
   name: string;
+  status?: 'active' | 'inactive';
+  isTestCompany?: boolean;
+  leaderSeatLimit?: number;
+  hrSeatLimit?: number;
   industry: string;
   values: string;
   philosophy: string;
@@ -33,6 +38,42 @@ export interface CompanyContext {
   webLinks: { title: string; url: string }[];
   attachments: { name: string; size: string; type: string; date: string }[];
   updatedAt: string;
+}
+
+export type InvitationStatus = 'pending' | 'accepted' | 'revoked' | 'expired';
+
+export interface InvitationItem {
+  id: string;
+  companyId: string;
+  email: string;
+  role: 'leader' | 'hr';
+  status: InvitationStatus;
+  expiresAt: string;
+}
+
+export interface CompanySeatRoleUsage {
+  limit: number;
+  activeProductionCount: number;
+  pendingInvitationCount: number;
+  consumedCount: number;
+  availableCount: number;
+  isOverLimit: boolean;
+  overLimitCount: number;
+}
+
+export interface CompanySeatUsageReportDto {
+  company: {
+    id: string;
+    name: string;
+    status: 'active' | 'inactive';
+    isTestCompany: boolean;
+    leaderSeatLimit: number;
+    hrSeatLimit: number;
+  };
+  usage: {
+    leader: CompanySeatRoleUsage;
+    hr: CompanySeatRoleUsage;
+  };
 }
 
 export type StageNumber = 1 | 2 | 3 | 4 | 5 | 6 | 7;
@@ -197,6 +238,7 @@ export interface MentorRequestDetails {
   leaderName: string;
   leaderEmail: string;
   leaderWhatsapp?: string;
+  currentLeaderWhatsapp?: string;
   leaderPosition?: string;
   companyName: string;
   currentStage: StageNumber;

@@ -1468,17 +1468,37 @@ export const AdminView: React.FC = () => {
                             <span>Ver Correo de Alerta Oficial</span>
                           </button>
                         )}
-                        <a
-                          href={`https://wa.me/${(leaderUser?.whatsapp || '525598765432').replace(/[^0-9]/g, '')}?text=${encodeURIComponent(
-                            `Hola ${inactive.leaderName}, te saludo desde Lidacta. Quería darte seguimiento sobre tu compromiso de liderazgo en "${inactive.title}" para saber si pudiste realizar la acción o si requieres apoyo para avanzar a la Etapa 6.`
-                          )}`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="px-3 py-1.5 bg-[#25D366] text-white hover:bg-[#20ba59] rounded-lg text-xs font-bold transition-all flex items-center gap-1 cursor-pointer active:scale-95 shadow-xs"
-                        >
-                          <PhoneCall className="w-3.5 h-3.5" />
-                          <span>Contactar por WhatsApp</span>
-                        </a>
+                        {(() => {
+                          const stage5Phone = (leaderUser?.whatsapp || '').trim();
+                          const cleanStage5Phone = stage5Phone.replace(/[^0-9]/g, '');
+                          const hasValidStage5Phone = cleanStage5Phone.length >= 8;
+                          if (!hasValidStage5Phone) {
+                            return (
+                              <button
+                                type="button"
+                                disabled
+                                className="px-3 py-1.5 bg-neutral-200 text-neutral-500 rounded-lg text-xs font-bold flex items-center gap-1 cursor-not-allowed opacity-80"
+                                title="Teléfono no registrado en el perfil del líder"
+                              >
+                                <PhoneCall className="w-3.5 h-3.5" />
+                                <span>Teléfono no registrado</span>
+                              </button>
+                            );
+                          }
+                          return (
+                            <a
+                              href={`https://wa.me/${cleanStage5Phone}?text=${encodeURIComponent(
+                                `Hola ${inactive.leaderName}, te saludo desde Lidacta. Quería darte seguimiento sobre tu compromiso de liderazgo en "${inactive.title}" para saber si pudiste realizar la acción o si requieres apoyo para avanzar a la Etapa 6.`
+                              )}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-3 py-1.5 bg-[#25D366] text-white hover:bg-[#20ba59] rounded-lg text-xs font-bold transition-all flex items-center gap-1 cursor-pointer active:scale-95 shadow-xs"
+                            >
+                              <PhoneCall className="w-3.5 h-3.5" />
+                              <span>Contactar por WhatsApp</span>
+                            </a>
+                          );
+                        })()}
                       </div>
                     </div>
                   </div>
@@ -3248,10 +3268,13 @@ export const AdminView: React.FC = () => {
               {filteredMentorRequests.map((req) => {
                 const details = req.mentorRequestDetails;
                 const reqStatus = details?.status || 'pendiente';
-                const whatsappNumber = details?.leaderWhatsapp || '+52 55 4321 9876';
+                const whatsappNumber = (details?.currentLeaderWhatsapp || '').trim();
                 const cleanPhone = whatsappNumber.replace(/[^0-9]/g, '');
+                const hasValidWhatsapp = cleanPhone.length >= 8;
                 const whatsappMsg = `Hola ${details?.leaderName || 'Líder'}, soy ${adminProfile.name || 'Tania Padierna'} de Lidacta. Recibí tu solicitud de Asesoría 1:1 sobre tu reto "${details?.caseTitle || 'Liderazgo'}" (Etapa ${details?.currentStage || 1}). Me encantará apoyarte. ¿En qué horario podemos conectar?`;
-                const whatsappLink = `https://wa.me/${cleanPhone}?text=${encodeURIComponent(whatsappMsg)}`;
+                const whatsappLink = hasValidWhatsapp
+                  ? `https://wa.me/${cleanPhone}?text=${encodeURIComponent(whatsappMsg)}`
+                  : '';
 
                 return (
                   <div
@@ -3353,17 +3376,29 @@ export const AdminView: React.FC = () => {
                       {/* Action buttons */}
                       <div className="flex items-center gap-2 flex-wrap">
                         {/* WhatsApp Direct */}
-                        <a
-                          href={whatsappLink}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="min-h-[44px] px-3.5 py-2 bg-[#246B2A] hover:bg-[#1E5723] text-white text-xs font-bold rounded-xl shadow-xs transition-colors flex items-center gap-2 cursor-pointer active:scale-95"
-                          title="Abrir chat directo con el líder en WhatsApp"
-                        >
-                          <MessageSquare className="w-3.5 h-3.5" />
-                          <span>Contactar por WhatsApp</span>
-                          <ExternalLink className="w-3 h-3 opacity-80" />
-                        </a>
+                        {hasValidWhatsapp ? (
+                          <a
+                            href={whatsappLink}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="min-h-[44px] px-3.5 py-2 bg-[#246B2A] hover:bg-[#1E5723] text-white text-xs font-bold rounded-xl shadow-xs transition-colors flex items-center gap-2 cursor-pointer active:scale-95"
+                            title="Abrir chat directo con el líder en WhatsApp"
+                          >
+                            <MessageSquare className="w-3.5 h-3.5" />
+                            <span>Contactar por WhatsApp</span>
+                            <ExternalLink className="w-3 h-3 opacity-80" />
+                          </a>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled
+                            className="min-h-[44px] px-3.5 py-2 bg-neutral-200 text-neutral-500 text-xs font-bold rounded-xl flex items-center gap-2 cursor-not-allowed opacity-80"
+                            title="El líder no tiene un teléfono vigente registrado en su perfil"
+                          >
+                            <MessageSquare className="w-3.5 h-3.5" />
+                            <span>Teléfono no registrado</span>
+                          </button>
+                        )}
 
                         {/* Simulated Email Preview */}
                         <button

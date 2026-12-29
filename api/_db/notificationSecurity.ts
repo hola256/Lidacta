@@ -148,6 +148,7 @@ export interface MentorRequestDbRow extends Record<string, unknown> {
   leader_name: string;
   leader_email: string;
   leader_whatsapp: string | null;
+  current_leader_whatsapp?: string | null;
   leader_position: string;
   company_name: string;
   current_stage: number;
@@ -182,6 +183,18 @@ const MENTOR_REQUEST_SELECT_COLUMNS = `
   email_from, email_to, email_reply_to, email_subject, email_body_text,
   email_status, email_sent, email_sent_at, email_provider_id, email_error,
   whatsapp_url_generated, created_at, updated_at
+`;
+
+const MENTOR_REQUEST_JOIN_SELECT_COLUMNS = `
+  mr.id, mr.leader_id, mr.company_id, mr.recipient_user_id,
+  mr.leader_name, mr.leader_email, mr.leader_whatsapp, mr.leader_position,
+  mr.company_name, mr.current_stage, mr.stage_name, mr.case_title,
+  mr.reason_text, mr.is_voice_audio,
+  mr.status, mr.admin_notes, mr.is_read,
+  mr.email_from, mr.email_to, mr.email_reply_to, mr.email_subject, mr.email_body_text,
+  mr.email_status, mr.email_sent, mr.email_sent_at, mr.email_provider_id, mr.email_error,
+  mr.whatsapp_url_generated, mr.created_at, mr.updated_at,
+  u.whatsapp AS current_leader_whatsapp
 `;
 
 function toIsoTimestamp(value: string | Date | null | undefined): string {
@@ -229,6 +242,11 @@ export function mapMentorRequestRowToNotification(
       leaderName: String(row.leader_name),
       leaderEmail: String(row.leader_email),
       leaderWhatsapp: row.leader_whatsapp ?? '',
+      currentLeaderWhatsapp:
+        typeof row.current_leader_whatsapp === 'string' &&
+        row.current_leader_whatsapp.trim()
+          ? row.current_leader_whatsapp.trim()
+          : undefined,
       leaderPosition: String(row.leader_position),
       companyName: String(row.company_name),
       currentStage,
@@ -368,16 +386,18 @@ export async function listMentorRequestsForAdminTx(
   const cleanCompanyId = requestedCompanyId?.trim() || null;
   const res = cleanCompanyId
     ? await executor.query<MentorRequestDbRow>(
-        `SELECT ${MENTOR_REQUEST_SELECT_COLUMNS}
-         FROM public.mentor_requests
-         WHERE company_id = $1
-         ORDER BY created_at DESC`,
+        `SELECT ${MENTOR_REQUEST_JOIN_SELECT_COLUMNS}
+         FROM public.mentor_requests mr
+         LEFT JOIN public.users u ON u.id = mr.leader_id
+         WHERE mr.company_id = $1
+         ORDER BY mr.created_at DESC`,
         [cleanCompanyId]
       )
     : await executor.query<MentorRequestDbRow>(
-        `SELECT ${MENTOR_REQUEST_SELECT_COLUMNS}
-         FROM public.mentor_requests
-         ORDER BY created_at DESC`
+        `SELECT ${MENTOR_REQUEST_JOIN_SELECT_COLUMNS}
+         FROM public.mentor_requests mr
+         LEFT JOIN public.users u ON u.id = mr.leader_id
+         ORDER BY mr.created_at DESC`
       );
 
   return res.rows.map(mapMentorRequestRowToNotification);
@@ -509,6 +529,7 @@ export interface StoredMentorRequestDetails {
   leaderName?: string;
   leaderEmail?: string;
   leaderWhatsapp?: string;
+  currentLeaderWhatsapp?: string;
   leaderPosition?: string;
   companyName?: string;
   currentStage?: number;

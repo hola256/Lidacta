@@ -244,9 +244,11 @@ function createInMemoryAuthDb(initialUsers: SimUserRow[]) {
       }
       if (text.includes('FROM public.mentor_requests')) {
         dbCallLog.push('SELECT');
-        const filtered = text.includes('WHERE company_id = $1')
-          ? mentorRequests.filter((r) => r.company_id === String(params[0]))
-          : [...mentorRequests];
+        const filtered =
+          text.includes('WHERE mr.company_id = $1') ||
+          text.includes('WHERE company_id = $1')
+            ? mentorRequests.filter((r) => r.company_id === String(params[0]))
+            : [...mentorRequests];
         filtered.sort(
           (a, b) =>
             new Date(String(b.created_at)).getTime() -
