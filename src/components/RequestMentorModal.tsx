@@ -27,32 +27,23 @@ interface RequestMentorModalProps {
 interface ApiErrorState {
   status?: number;
   message: string;
-  details?: string;
-  hint?: string;
-}
-
-interface ResendSuccessState {
-  id?: string;
-  recipient: string;
-  timestamp: string;
 }
 
 export const RequestMentorModal: React.FC<RequestMentorModalProps> = ({ isOpen, onClose }) => {
-  const { currentUser, activeMentorship, requestHumanMentor } = useLidacta();
+  const { currentUser, sessionUser, isImpersonating, activeMentorship, requestHumanMentor } = useLidacta();
 
   const [reasonText, setReasonText] = useState('');
   const [priority, setPriority] = useState<'normal' | 'alta'>('normal');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [apiError, setApiError] = useState<ApiErrorState | null>(null);
   const [qaBlockedMessage, setQaBlockedMessage] = useState<string | null>(null);
-  const [resendSuccess, setResendSuccess] = useState<ResendSuccessState | null>(null);
 
   const [submittedData, setSubmittedData] = useState<{
     success: boolean;
     whatsappUrl: string;
     notificationId: string;
-    resendId?: string;
-    recipient?: string;
+    realEmailSent: boolean;
+    realEmailError?: string;
   } | null>(null);
 
   if (!isOpen) return null;
@@ -65,119 +56,7 @@ export const RequestMentorModal: React.FC<RequestMentorModalProps> = ({ isOpen, 
   const currentStageNum = (activeMentorship?.currentStage || 1) as StageNumber;
   const currentStageMeta = STAGE_META[currentStageNum];
 
-  /**
-   * Dispatches the actual HTTP request to /api/send (Resend).
-   * Returns { ok: true, data } or { ok: false, error: ApiErrorState }.
-   */
-  const dispatchRealEmail = async (
-    fullReason: string,
-    transcriptText: string,
-    isVoice: boolean
-  ): Promise<{ ok: boolean; data?: any; error?: ApiErrorState }> => {
-    if (isQaSession) {
-      setQaBlockedMessage(QA_MENTOR_REQUEST_BLOCKED_MESSAGE);
-      return {
-        ok: false,
-        error: {
-          status: 403,
-          message: QA_MENTOR_REQUEST_BLOCKED_MESSAGE,
-        },
-      };
-    }
-
-    const formattedDate = new Date().toLocaleString('es-MX', {
-      timeZone: 'America/Mexico_City',
-      dateStyle: 'full',
-      timeStyle: 'medium',
-    });
-
-    const payload = {
-      leaderId: currentUser.id,
-      sessionId: activeMentorship?.id,
-      isTestSession: Boolean(activeMentorship?.isTestSession),
-      leaderName: currentUser.name,
-      message: fullReason,
-      transcript: transcriptText,
-      date: formattedDate,
-      leaderEmail: currentUser.email,
-      leaderPosition: currentUser.position,
-      companyName: currentUser.companyName,
-      currentStage: currentStageNum,
-      caseTitle: activeMentorship?.title || 'Acompañamiento en curso',
-      reasonText: fullReason,
-      isVoiceAudio: isVoice,
-    };
-
-    console.log('[Asesoría 1:1] 🚀 Forzando petición real POST a /api/send con payload:', payload);
-
-    try {
-      const response = await fetch('/api/send', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        },
-        body: JSON.stringify(payload),
-      });
-
-      let responseData: any = null;
-      const contentType = response.headers.get('content-type') || '';
-
-      if (contentType.includes('application/json')) {
-        responseData = await response.json();
-      } else {
-        const text = await response.text();
-        try {
-          responseData = JSON.parse(text);
-        } catch {
-          responseData = { rawText: text };
-        }
-      }
-
-      console.log('[Asesoría 1:1] 📥 Respuesta de /api/send:', {
-        status: response.status,
-        ok: response.ok,
-        data: responseData,
-      });
-
-      if (!response.ok || (responseData && responseData.success === false)) {
-        let hint = 'Verifica la configuración del servidor.';
-        if (response.status === 404) {
-          hint = 'El servidor devolvió HTTP 404 para /api/send. En Vercel, asegúrate de que el archivo /api/send.ts esté en la raíz del repositorio.';
-        } else if (response.status === 500 && (responseData?.error?.includes?.('RESEND_API_KEY') || responseData?.hint)) {
-          hint = responseData.hint || 'Falta la variable de entorno RESEND_API_KEY en tu proyecto de Vercel (Settings > Environment Variables).';
-        } else if (responseData?.error) {
-          hint = typeof responseData.error === 'string' ? responseData.error : JSON.stringify(responseData.error);
-        }
-
-        return {
-          ok: false,
-          error: {
-            status: response.status,
-            message: responseData?.error || `Error HTTP ${response.status} al despachar con Resend`,
-            details: responseData?.details ? JSON.stringify(responseData.details) : undefined,
-            hint,
-          },
-        };
-      }
-
-      return {
-        ok: true,
-        data: responseData,
-      };
-    } catch (networkErr: any) {
-      console.error('[Asesoría 1:1] ❌ Error de red al llamar a /api/send:', networkErr);
-      return {
-        ok: false,
-        error: {
-          message: networkErr?.message || 'Error de red al conectar con /api/send',
-          hint: 'Revisa tu conexión a internet o comprueba si el endpoint /api/send está activo en Vercel.',
-        },
-      };
-    }
-  };
-
-  const handleSubmit = async (e?: React.FormEvent, forceBypassEmail = false) => {
+  const handleSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (isQaSession) {
       setApiError(null);
@@ -185,6 +64,20 @@ export const RequestMentorModal: React.FC<RequestMentorModalProps> = ({ isOpen, 
       return;
     }
     if (!reasonText.trim() || isSubmitting) return;
+
+    if (
+      !sessionUser ||
+      sessionUser.role !== 'leader' ||
+      isImpersonating ||
+      currentUser.role !== 'leader'
+    ) {
+      setApiError({
+        status: 403,
+        message:
+          'Solo líderes autenticados pueden solicitar asesoría 1:1 (no disponible en modo administrador o inspector).',
+      });
+      return;
+    }
 
     setIsSubmitting(true);
     setApiError(null);
@@ -196,37 +89,20 @@ export const RequestMentorModal: React.FC<RequestMentorModalProps> = ({ isOpen, 
         : reasonText.trim();
 
     try {
-      let emailDispatchResult: { ok: boolean; data?: any; error?: ApiErrorState } = { ok: true };
-
-      if (!forceBypassEmail) {
-        emailDispatchResult = await dispatchRealEmail(fullReason, '', false);
-      }
-
-      if (!emailDispatchResult.ok && !forceBypassEmail) {
-        setApiError(emailDispatchResult.error || { message: 'Error desconocido al enviar correo' });
-        setIsSubmitting(false);
+      const result = await requestHumanMentor(fullReason, false);
+      if (!result.success) {
+        setApiError({
+          message: result.message || 'El servidor rechazó la solicitud de mentoría.',
+        });
         return;
       }
 
-      // If email succeeded or bypassed, record Resend details and sync local/central mentorship state
-      const resendId = emailDispatchResult.data?.id;
-      const recipient = emailDispatchResult.data?.recipient || 'hola@lidacta.com';
-
-      if (resendId) {
-        setResendSuccess({
-          id: resendId,
-          recipient,
-          timestamp: new Date().toLocaleTimeString('es-MX'),
-        });
-      }
-
-      const result = await requestHumanMentor(fullReason, false);
       setSubmittedData({
         success: true,
         whatsappUrl: result.whatsappUrl,
         notificationId: result.notificationId,
-        resendId,
-        recipient,
+        realEmailSent: Boolean(result.realEmailSent),
+        realEmailError: result.realEmailError,
       });
     } catch (err: any) {
       console.error('Error procesando solicitud de mentoría:', err);
@@ -242,13 +118,28 @@ export const RequestMentorModal: React.FC<RequestMentorModalProps> = ({ isOpen, 
     setReasonText((prev) => (prev ? `${prev} ${text}` : text));
   };
 
-  const handleVoiceSendDirect = async (text: string, forceBypassEmail = false) => {
+  const handleVoiceSendDirect = async (text: string) => {
     if (isQaSession) {
       setApiError(null);
       setQaBlockedMessage(QA_MENTOR_REQUEST_BLOCKED_MESSAGE);
       return;
     }
     if (!text.trim() || isSubmitting) return;
+
+    if (
+      !sessionUser ||
+      sessionUser.role !== 'leader' ||
+      isImpersonating ||
+      currentUser.role !== 'leader'
+    ) {
+      setApiError({
+        status: 403,
+        message:
+          'Solo líderes autenticados pueden solicitar asesoría 1:1 (no disponible en modo administrador o inspector).',
+      });
+      return;
+    }
+
     setIsSubmitting(true);
     setApiError(null);
     setQaBlockedMessage(null);
@@ -259,36 +150,20 @@ export const RequestMentorModal: React.FC<RequestMentorModalProps> = ({ isOpen, 
         : `[Nota de Voz] ${text.trim()}`;
 
     try {
-      let emailDispatchResult: { ok: boolean; data?: any; error?: ApiErrorState } = { ok: true };
-
-      if (!forceBypassEmail) {
-        emailDispatchResult = await dispatchRealEmail(fullReason, text.trim(), true);
-      }
-
-      if (!emailDispatchResult.ok && !forceBypassEmail) {
-        setApiError(emailDispatchResult.error || { message: 'Error desconocido al despachar nota de voz por correo' });
-        setIsSubmitting(false);
+      const result = await requestHumanMentor(fullReason, true);
+      if (!result.success) {
+        setApiError({
+          message: result.message || 'El servidor rechazó la solicitud de mentoría.',
+        });
         return;
       }
 
-      const resendId = emailDispatchResult.data?.id;
-      const recipient = emailDispatchResult.data?.recipient || 'hola@lidacta.com';
-
-      if (resendId) {
-        setResendSuccess({
-          id: resendId,
-          recipient,
-          timestamp: new Date().toLocaleTimeString('es-MX'),
-        });
-      }
-
-      const result = await requestHumanMentor(fullReason, true);
       setSubmittedData({
         success: true,
         whatsappUrl: result.whatsappUrl,
         notificationId: result.notificationId,
-        resendId,
-        recipient,
+        realEmailSent: Boolean(result.realEmailSent),
+        realEmailError: result.realEmailError,
       });
     } catch (err: any) {
       console.error('Error procesando nota de voz para mentoría:', err);
@@ -306,7 +181,6 @@ export const RequestMentorModal: React.FC<RequestMentorModalProps> = ({ isOpen, 
     setSubmittedData(null);
     setApiError(null);
     setQaBlockedMessage(null);
-    setResendSuccess(null);
     onClose();
   };
 
@@ -366,9 +240,9 @@ export const RequestMentorModal: React.FC<RequestMentorModalProps> = ({ isOpen, 
             </div>
           )}
 
-          {/* VISIBLE ERROR BANNER: Shown if /api/send fails */}
+          {/* VISIBLE ERROR BANNER: Shown if /api/mentor/request fails or rejects */}
           {apiError && !isQaSession && (
-            <div className="p-3.5 sm:p-4 bg-red-50 border border-red-300 rounded-xl text-left space-y-3 w-full box-border">
+            <div className="p-3.5 sm:p-4 bg-red-50 border border-red-300 rounded-xl text-left space-y-2 w-full box-border">
               <div className="flex items-start gap-2.5 sm:gap-3">
                 <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-xl bg-red-100 text-red-600 flex items-center justify-center shrink-0 mt-0.5">
                   <AlertTriangle className="w-4 h-4 sm:w-5 sm:h-5" />
@@ -376,7 +250,7 @@ export const RequestMentorModal: React.FC<RequestMentorModalProps> = ({ isOpen, 
                 <div className="flex-1 min-w-0 space-y-1">
                   <div className="flex flex-wrap items-center justify-between gap-1">
                     <h4 className="font-heading font-bold text-xs sm:text-sm text-red-800">
-                      Aviso: No se pudo enviar la solicitud por correo
+                      No se pudo registrar la solicitud de asesoría
                     </h4>
                     {apiError.status && (
                       <span className="text-[10px] font-mono bg-red-200 text-red-800 px-1.5 py-0.5 rounded-full font-bold">
@@ -387,33 +261,7 @@ export const RequestMentorModal: React.FC<RequestMentorModalProps> = ({ isOpen, 
                   <p className="text-xs text-red-700 leading-relaxed font-medium break-words">
                     {safeString(apiError.message)}
                   </p>
-                  {apiError.hint && (
-                    <div className="flex items-start gap-1.5 p-2 bg-white/70 rounded-lg text-[11px] text-red-800 border border-red-200 mt-2 break-words">
-                      <Info className="w-3.5 h-3.5 text-red-600 shrink-0 mt-0.5" />
-                      <span>{safeString(apiError.hint)}</span>
-                    </div>
-                  )}
                 </div>
-              </div>
-
-              <div className="flex flex-col sm:flex-row gap-2 pt-1 border-t border-red-200 w-full">
-                <button
-                  type="button"
-                  onClick={() => handleSubmit(undefined, false)}
-                  disabled={isSubmitting}
-                  className="w-full sm:flex-1 min-h-[38px] flex items-center justify-center gap-1.5 px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isSubmitting ? 'animate-spin' : ''}`} />
-                  <span>Reintentar envío</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSubmit(undefined, true)}
-                  disabled={isSubmitting}
-                  className="w-full sm:flex-1 min-h-[38px] flex items-center justify-center gap-1.5 px-3 py-1.5 bg-white hover:bg-red-50 text-red-700 border border-red-300 text-xs font-semibold rounded-xl transition-colors cursor-pointer"
-                >
-                  <span>Continuar y notificar en el Panel</span>
-                </button>
               </div>
             </div>
           )}
@@ -427,12 +275,33 @@ export const RequestMentorModal: React.FC<RequestMentorModalProps> = ({ isOpen, 
 
               <div className="space-y-2 max-w-md mx-auto px-1 sm:px-2 w-full">
                 <h3 className="font-heading font-extrabold text-lg sm:text-2xl text-[#2D1B4E] leading-tight">
-                  ¡Solicitud Enviada con Éxito!
+                  ¡Solicitud Registrada con Éxito!
                 </h3>
                 <p className="text-xs sm:text-sm text-[#4A3F55] leading-relaxed">
-                  Hemos recibido tu solicitud. Tania Padierna (Directora de Mentoría) ha sido notificada y te contactará a la brevedad para coordinar la sesión.
+                  Tu solicitud quedó registrada en el Panel de Mentoría para Tania Padierna (Directora de Mentoría), quien te contactará a la brevedad.
                 </p>
               </div>
+
+              {submittedData.realEmailSent ? (
+                <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-800 font-medium text-left flex items-start gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  <span>También se envió la notificación automática por correo electrónico.</span>
+                </div>
+              ) : (
+                <div
+                  data-testid="mentor-email-warning"
+                  className="p-3 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900 text-left flex items-start gap-2"
+                >
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <p className="font-bold">Aviso sobre el envío de correo</p>
+                    <p className="text-amber-800 leading-relaxed">
+                      Tu solicitud ya quedó registrada en el sistema, pero no se pudo completar el envío automático por correo
+                      {submittedData.realEmailError ? `: ${safeString(submittedData.realEmailError)}` : '.'}
+                    </p>
+                  </div>
+                </div>
+              )}
 
               <div className="pt-2 max-w-xs mx-auto w-full">
                 <button
@@ -446,7 +315,7 @@ export const RequestMentorModal: React.FC<RequestMentorModalProps> = ({ isOpen, 
             </div>
           ) : (
             /* Request Form */
-            <form onSubmit={(e) => handleSubmit(e, false)} className="space-y-4 w-full max-w-full box-border overflow-x-hidden">
+            <form onSubmit={(e) => handleSubmit(e)} className="space-y-4 w-full max-w-full box-border overflow-x-hidden">
               {/* Context banner showing leader and current case info */}
               <div className="p-3 sm:p-4 bg-[#FFF7EF] border border-[#FFD3BF] rounded-2xl space-y-1.5 w-full max-w-full box-border overflow-hidden">
                 <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-xs text-[#2D1B4E] font-bold">
@@ -531,7 +400,7 @@ export const RequestMentorModal: React.FC<RequestMentorModalProps> = ({ isOpen, 
                   disabled={isSubmitting || isQaSession}
                   isSending={isSubmitting}
                   onTranscript={handleVoiceTranscript}
-                  onSendDirect={(transcript) => handleVoiceSendDirect(transcript, false)}
+                  onSendDirect={(transcript) => handleVoiceSendDirect(transcript)}
                 />
               </div>
 
