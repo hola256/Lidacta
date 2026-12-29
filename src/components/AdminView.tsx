@@ -1557,7 +1557,7 @@ export const AdminView: React.FC = () => {
                 </p>
               </div>
               <span className="text-xs font-semibold text-[#BF3A1B] tabular-nums">
-                {filteredMentorships.length} casos activos
+                {filteredMentorships.length} {filteredMentorships.length === 1 ? 'caso' : 'casos'}
               </span>
             </div>
 
@@ -1575,6 +1575,18 @@ export const AdminView: React.FC = () => {
                   m.status !== 'completed' &&
                   currentHistoryItem &&
                   Date.now() - new Date(currentHistoryItem.enteredAt).getTime() > 1000 * 60 * 60 * 48;
+                const statusLabel =
+                  m.status === 'completed'
+                    ? 'Concluida'
+                    : m.status === 'in_action'
+                    ? 'En acción'
+                    : 'Activa';
+                const statusBadgeClass =
+                  m.status === 'completed'
+                    ? 'bg-[#E2F7E1] text-[#246B2A]'
+                    : m.status === 'in_action'
+                    ? 'bg-amber-100 text-amber-800'
+                    : 'bg-[#C9BDF2]/40 text-[#2D1B4E]';
 
                 return (
                   <div key={m.id} className="p-4 bg-[#FFF7EF]/50 border border-[#493447]/10 rounded-2xl space-y-2.5">
@@ -1583,26 +1595,49 @@ export const AdminView: React.FC = () => {
                         <span className="font-bold text-xs text-[#2D1B4E] block">{m.leaderName}</span>
                         <span className="text-[10px] text-[#4A3F55]/70 block">{m.companyName}</span>
                       </div>
-                      <span
-                        className={`px-2 py-0.5 rounded text-[10px] font-bold shrink-0 ${
-                          m.status === 'completed'
-                            ? 'bg-[#E2F7E1] text-[#246B2A]'
-                            : isStuck
-                            ? 'bg-red-100 text-red-700'
-                            : 'bg-[#FFD3BF] text-[#BF3A1B]'
-                        }`}
-                      >
-                        {m.status === 'completed' ? 'Concluido' : `Etapa ${m.currentStage}`}
-                      </span>
+                      <div className="flex items-center gap-1.5 flex-wrap justify-end shrink-0">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                            isStuck ? 'bg-red-100 text-red-700' : 'bg-[#FFD3BF] text-[#BF3A1B]'
+                          }`}
+                        >
+                          Etapa {m.currentStage}
+                        </span>
+                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${statusBadgeClass}`}>
+                          {statusLabel}
+                        </span>
+                      </div>
                     </div>
+                    {isStuck && (
+                      <span className="block text-[9px] text-red-600 font-semibold">
+                        ⚠️ Detenido
+                      </span>
+                    )}
 
                     <div>
                       <h4 className="text-xs font-semibold text-[#2D1B4E]">{m.title}</h4>
                       <span className="text-[10px] text-[#BF3A1B]">{m.theme}</span>
                     </div>
 
+                    {m.stageHistory.length > 0 && (
+                      <div className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px] text-[#4A3F55] tabular-nums">
+                        {m.stageHistory.map((h) => {
+                          const stageDurationLabel = h.durationMinutes
+                            ? `${h.durationMinutes} min`
+                            : m.status === 'completed' && h.stage === 7
+                            ? 'Cierre'
+                            : 'En curso';
+                          return (
+                            <span key={h.stage}>
+                              E{h.stage}: {stageDurationLabel}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
+
                     <div className="flex items-center justify-between text-[11px] text-[#4A3F55]/70 pt-2 border-t border-[#493447]/5">
-                      <span>Entró: {enteredDate}</span>
+                      <span>Entró a Etapa {m.currentStage}: {enteredDate}</span>
                       <button
                         onClick={() => setSelectedMentorshipForAudit(m)}
                         className="min-h-[40px] px-3 py-1.5 bg-white border border-[#493447]/20 rounded-xl text-xs font-semibold text-[#2D1B4E] hover:border-[#BF3A1B] flex items-center gap-1.5 cursor-pointer shadow-xs active:scale-95"
@@ -1624,6 +1659,7 @@ export const AdminView: React.FC = () => {
                     <th className="p-3">Líder & Empresa</th>
                     <th className="p-3">Caso Planteado</th>
                     <th className="p-3 text-center">Etapa Actual</th>
+                    <th className="p-3 text-center">Estado</th>
                     <th className="p-3">Fechas de Entrada</th>
                     <th className="p-3 text-right">Tiempo por Etapa</th>
                     <th className="p-3 text-center">Auditoría</th>
@@ -1644,6 +1680,18 @@ export const AdminView: React.FC = () => {
                       m.status !== 'completed' &&
                       currentHistoryItem &&
                       Date.now() - new Date(currentHistoryItem.enteredAt).getTime() > 1000 * 60 * 60 * 48;
+                    const statusLabel =
+                      m.status === 'completed'
+                        ? 'Concluida'
+                        : m.status === 'in_action'
+                        ? 'En acción'
+                        : 'Activa';
+                    const statusBadgeClass =
+                      m.status === 'completed'
+                        ? 'bg-[#E2F7E1] text-[#246B2A]'
+                        : m.status === 'in_action'
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-[#C9BDF2]/40 text-[#2D1B4E]';
 
                     return (
                       <tr key={m.id} className="hover:bg-[#FFF7EF]/40 transition-colors">
@@ -1658,14 +1706,10 @@ export const AdminView: React.FC = () => {
                         <td className="p-3 text-center">
                           <span
                             className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                              m.status === 'completed'
-                                ? 'bg-[#E2F7E1] text-[#246B2A]'
-                               : isStuck
-                                ? 'bg-red-100 text-red-700'
-                                : 'bg-[#FFD3BF] text-[#BF3A1B]'
+                              isStuck ? 'bg-red-100 text-red-700' : 'bg-[#FFD3BF] text-[#BF3A1B]'
                             }`}
                           >
-                            {m.status === 'completed' ? 'Concluido' : `Etapa ${m.currentStage}`}
+                            Etapa {m.currentStage}
                           </span>
                           {isStuck && (
                             <span className="block text-[9px] text-red-600 font-semibold mt-0.5">
@@ -1673,15 +1717,27 @@ export const AdminView: React.FC = () => {
                             </span>
                           )}
                         </td>
+                        <td className="p-3 text-center">
+                          <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${statusBadgeClass}`}>
+                            {statusLabel}
+                          </span>
+                        </td>
                         <td className="p-3 text-[#4A3F55] text-[11px] tabular-nums">
                           Entró a Etapa {m.currentStage}: {enteredDate}
                         </td>
                         <td className="p-3 text-right tabular-nums">
-                          {m.stageHistory.map((h) => (
-                            <div key={h.stage} className="text-[10px] text-[#4A3F55]">
-                              E{h.stage}: {h.durationMinutes ? `${h.durationMinutes} min` : 'En curso'}
-                            </div>
-                          ))}
+                          {m.stageHistory.map((h) => {
+                            const stageDurationLabel = h.durationMinutes
+                              ? `${h.durationMinutes} min`
+                              : m.status === 'completed' && h.stage === 7
+                              ? 'Cierre'
+                              : 'En curso';
+                            return (
+                              <div key={h.stage} className="text-[10px] text-[#4A3F55]">
+                                E{h.stage}: {stageDurationLabel}
+                              </div>
+                            );
+                          })}
                         </td>
                         <td className="p-3 text-center">
                           <button
