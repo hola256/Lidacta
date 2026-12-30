@@ -521,27 +521,6 @@ function buildStage2LocalContextRule(params: {
   leaderProfile?: any;
   companyContext?: any;
 }): string {
-  const stage1Utterances: string[] = [];
-  const stage2Utterances: string[] = [];
-
-  for (const m of Array.isArray(params.history) ? params.history : []) {
-    if (!m || typeof m !== 'object') continue;
-    if (m.sender !== 'leader' && m.role !== 'user') continue;
-    const text = String(m.text || m.content || '').trim();
-    if (!text || isMetaOrOperationalStage2Text(text)) continue;
-    const msgStage = Number(m.stage);
-    if (msgStage === 2) {
-      stage2Utterances.push(text);
-    } else if (!msgStage || msgStage === 1) {
-      stage1Utterances.push(text);
-    }
-  }
-
-  const latest = (params.latestUserMessage || '').trim();
-  if (latest && !isMetaOrOperationalStage2Text(latest) && !stage2Utterances.includes(latest)) {
-    stage2Utterances.push(latest);
-  }
-
   const profileBits = [
     params.leaderProfile?.position ? `Puesto: ${params.leaderProfile.position}` : '',
     params.leaderProfile?.area ? `Área: ${params.leaderProfile.area}` : '',
@@ -556,10 +535,7 @@ function buildStage2LocalContextRule(params: {
   return `
 REGLA LOCAL DE ETAPA 2 (DIAGNÓSTICO DE HABILIDADES CON EVIDENCIA VERIFICABLE):
 - Contexto completo del caso actual (NO diagnostiques basándote solo en el último mensaje):
-  * Título de referencia (no usar por sí solo como evidencia): ${params.caseTitle || 'Caso actual'}
-  * Desafío inicial del caso: ${params.initialChallenge || 'No especificado'}
-  * Relato del líder en Etapa 1: ${stage1Utterances.join(' | ') || 'Sin mensajes sustantivos previos'}
-  * Aportes del líder en Etapa 2: ${stage2Utterances.join(' | ') || 'Aún sin aportes nuevos en Etapa 2'}
+  * Toma el título de referencia (no usar por sí solo como evidencia), el desafío inicial y todos los aportes del líder de Etapa 1 y Etapa 2 directamente del historial de la conversación y del contexto de sesión ya proporcionados.
   * Perfil y contexto laboral (usar únicamente si aporta evidencia relevante al caso): ${profileBits || 'No especificado'}
 - Requisitos obligatorios para proponer habilidades en "identifiedSkills":
   1. Cada habilidad DEBE enviarse como objeto { "skill": "...", "evidenceText": "..." } donde "evidenceText" sea una cita breve o paráfrasis fiel de comportamientos, decisiones o dificultades concretas relatadas por el líder en el caso actual (Etapa 1 o Etapa 2).
