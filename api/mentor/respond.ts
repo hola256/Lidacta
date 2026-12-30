@@ -1,5 +1,6 @@
 // Self-contained skillsConsolidator subset to avoid ERR_MODULE_NOT_FOUND in Vercel Node ESM runtime.
 // Sincronizado exactamente con src/utils/skillsConsolidator.ts y src/types/lidacta.ts (sin modificarlos).
+import { createHash } from 'node:crypto';
 import {
   applyLegacySafeCorsHeaders,
   requireLegacyAuthenticatedActor,
@@ -4575,11 +4576,18 @@ export default async function handler(
     typeof globalThis.crypto?.randomUUID === 'function'
       ? globalThis.crypto.randomUUID()
       : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  let opaqueMentorshipRef: string | null = null;
+  let requestKind: 'message' | 'stage_transition' = 'message';
   let usageRequestStats: {
     stage: number;
     historyTurns: number;
     contentsTurns: number;
     systemPromptChars: number;
+    stageRulesChars: number | null;
+    feedbackLanguageRuleChars: number | null;
+    structuredContextChars: number | null;
+    historySerializedChars: number | null;
+    finalTurnPromptChars: number | null;
     contentsChars: number;
     requestBodyBytes: number | null;
   } = {
@@ -4587,8 +4595,80 @@ export default async function handler(
     historyTurns: 0,
     contentsTurns: 0,
     systemPromptChars: 0,
+    stageRulesChars: null,
+    feedbackLanguageRuleChars: null,
+    structuredContextChars: null,
+    historySerializedChars: null,
+    finalTurnPromptChars: null,
     contentsChars: 0,
     requestBodyBytes: null,
+  };
+
+  const createOpaqueMentorshipRef = (rawId: unknown): string | null => {
+    try {
+      const normalized = typeof rawId === 'string' ? rawId.trim() : '';
+      if (!normalized) return null;
+      return `m_${createHash('sha256').update(normalized).digest('hex').slice(0, 16)}`;
+    } catch {
+      return null;
+    }
+  };
+
+  const safeJsonCharLength = (value: unknown): number | null => {
+    try {
+      return JSON.stringify(value).length;
+    } catch {
+      return null;
+    }
+  };
+
+  const classifyRequestKind = (msg: string): 'message' | 'stage_transition' =>
+    /^\[Avanzando a Etapa [1-7]\]$/i.test(msg.trim()) ? 'stage_transition' : 'message';
+
+  const classifyGeminiOutcome = (params: {
+    ok?: boolean;
+    httpStatus?: number | null;
+    isTimeout?: boolean;
+  }):
+    | 'ok'
+    | 'payment_required_402'
+    | 'auth_401_403'
+    | 'rate_limit_429'
+    | 'server_5xx'
+    | 'timeout'
+    | 'client_4xx'
+    | 'unknown_error' => {
+    if (params.ok) return 'ok';
+    if (params.isTimeout) return 'timeout';
+    const s = params.httpStatus;
+    if (s === 402) return 'payment_required_402';
+    if (s === 401 || s === 403) return 'auth_401_403';
+    if (s === 429) return 'rate_limit_429';
+    if (typeof s === 'number' && s >= 500 && s < 600) return 'server_5xx';
+    if (typeof s === 'number' && s >= 400 && s < 500) return 'client_4xx';
+    return 'unknown_error';
+  };
+
+  const emitUsageLog = (
+    level: 'log' | 'warn',
+    payload: Record<string, unknown>
+  ): void => {
+    try {
+      const line = `[Lidacta Usage] ${JSON.stringify({
+        interactionId: requestTraceId,
+        traceId: requestTraceId,
+        mentorshipRef: opaqueMentorshipRef,
+        requestKind,
+        ...payload,
+      })}`;
+      if (level === 'warn') {
+        console.warn(line);
+      } else {
+        console.log(line);
+      }
+    } catch {
+      // Observabilidad tolerante a fallos: nunca interrumpir la respuesta
+    }
   };
 
   try {
@@ -4671,6 +4751,8 @@ export default async function handler(
     leaderFirstName = (leaderProfile?.name || 'Líder').split(' ')[0];
     resolvedUserMessage = rawUserMessage.trim();
     const targetCaseId = caseId || mentorshipId || sessionData?.id || '';
+    opaqueMentorshipRef = createOpaqueMentorshipRef(targetCaseId);
+    requestKind = classifyRequestKind(resolvedUserMessage);
 
     const rawHistory = Array.isArray(conversationHistory)
       ? conversationHistory
@@ -4898,35 +4980,36 @@ export default async function handler(
 
     if (!apiKey) {
       console.error('ERROR: No se detectó ninguna GEMINI_API_KEY en process.env');
-      console.warn(
-        `[Lidacta Usage] ${JSON.stringify({
-          event: 'server_error',
-          outcome: 'config_error',
-          traceId: requestTraceId,
-          attempt: 0,
-          attemptTotal: 0,
-          attemptRole: 'none',
-          usedFallback: false,
-          model: null,
-          modelVersion: null,
-          usageMetadataAvailable: false,
-          promptTokenCount: null,
-          candidatesTokenCount: null,
-          thoughtsTokenCount: null,
-          totalTokenCount: null,
-          cachedContentTokenCount: null,
-          status: 500,
-          googleErrorCode: null,
-          googleErrorStatus: null,
-          errorClassification: 'missing_api_key',
-          isTimeout: false,
-          headersElapsedMs: null,
-          bodyReadElapsedMs: null,
-          totalElapsedMs: Date.now() - requestStartTime,
-          requestElapsedMs: Date.now() - requestStartTime,
-          ...usageRequestStats,
-        })}`
-      );
+      emitUsageLog('warn', {
+        event: 'server_error',
+        outcome: 'unknown_error',
+        attemptNumber: 0,
+        attempt: 0,
+        attemptTotal: 0,
+        attemptType: 'none',
+        attemptRole: 'none',
+        usedFallback: false,
+        model: null,
+        modelVersion: null,
+        usageMetadataAvailable: false,
+        promptTokenCount: null,
+        candidatesTokenCount: null,
+        thoughtsTokenCount: null,
+        totalTokenCount: null,
+        cachedContentTokenCount: null,
+        httpStatus: 500,
+        status: 500,
+        googleErrorCode: null,
+        googleErrorStatus: null,
+        errorClassification: 'missing_api_key',
+        isTimeout: false,
+        latencyMs: Date.now() - requestStartTime,
+        headersElapsedMs: null,
+        bodyReadElapsedMs: null,
+        totalElapsedMs: Date.now() - requestStartTime,
+        requestElapsedMs: Date.now() - requestStartTime,
+        ...usageRequestStats,
+      });
       return res.status(500).json({
         success: false,
         responseSource: 'error',
@@ -5246,11 +5329,22 @@ Genera tu respuesta como Lidacta para la Etapa ${currentStageNum} en formato JSO
           : 0),
       0
     );
+    const stageRulesChars =
+      stage2LocalRule.length +
+      stage3LocalRule.length +
+      stage4LocalRule.length +
+      stage6LocalRule.length +
+      stage7LocalRule.length;
     const requestStats = {
       stage: currentStageNum,
       historyTurns: resolvedHistory.length,
       contentsTurns: contents.length,
       systemPromptChars: systemPrompt.length,
+      stageRulesChars,
+      feedbackLanguageRuleChars: feedbackLanguageLocalRule.length,
+      structuredContextChars: safeJsonCharLength(safeSessionContext || {}),
+      historySerializedChars: safeJsonCharLength(contents.slice(0, -1)),
+      finalTurnPromptChars: finalTurnPrompt.length,
       contentsChars,
       requestBodyBytes: new TextEncoder().encode(requestBodyPayload).length,
     };
@@ -5309,35 +5403,36 @@ Genera tu respuesta como Lidacta para la Etapa ${currentStageNum} en formato JSO
           const bodyReadElapsedMs = Date.now() - bodyReadStartTime;
           console.log(`[Lidacta Telemetry] [${modelName}] Cuerpo JSON leído con éxito. Lectura body: ${bodyReadElapsedMs}ms | Tiempo total: ${totalElapsedMs}ms`);
           const usage = data?.usageMetadata ?? null;
-          console.log(
-            `[Lidacta Usage] ${JSON.stringify({
-              event: 'gemini_success',
-              outcome: 'success',
-              traceId: requestTraceId,
-              attempt: i + 1,
-              attemptTotal: attemptQueue.length,
-              attemptRole,
-              usedFallback: attemptRole !== 'primary',
-              model: modelName,
-              modelVersion: typeof data?.modelVersion === 'string' ? data.modelVersion : null,
-              usageMetadataAvailable: Boolean(usage),
-              promptTokenCount: typeof usage?.promptTokenCount === 'number' ? usage.promptTokenCount : null,
-              candidatesTokenCount: typeof usage?.candidatesTokenCount === 'number' ? usage.candidatesTokenCount : null,
-              thoughtsTokenCount: typeof usage?.thoughtsTokenCount === 'number' ? usage.thoughtsTokenCount : null,
-              totalTokenCount: typeof usage?.totalTokenCount === 'number' ? usage.totalTokenCount : null,
-              cachedContentTokenCount: typeof usage?.cachedContentTokenCount === 'number' ? usage.cachedContentTokenCount : null,
-              status: response.status,
-              googleErrorCode: null,
-              googleErrorStatus: null,
-              errorClassification: 'none',
-              isTimeout: false,
-              headersElapsedMs,
-              bodyReadElapsedMs,
-              totalElapsedMs,
-              requestElapsedMs: Date.now() - requestStartTime,
-              ...requestStats,
-            })}`
-          );
+          emitUsageLog('log', {
+            event: 'gemini_success',
+            outcome: classifyGeminiOutcome({ ok: true, httpStatus: response.status }),
+            attemptNumber: i + 1,
+            attempt: i + 1,
+            attemptTotal: attemptQueue.length,
+            attemptType: attemptRole,
+            attemptRole,
+            usedFallback: attemptRole !== 'primary',
+            model: modelName,
+            modelVersion: typeof data?.modelVersion === 'string' ? data.modelVersion : null,
+            usageMetadataAvailable: Boolean(usage),
+            promptTokenCount: typeof usage?.promptTokenCount === 'number' ? usage.promptTokenCount : null,
+            candidatesTokenCount: typeof usage?.candidatesTokenCount === 'number' ? usage.candidatesTokenCount : null,
+            thoughtsTokenCount: typeof usage?.thoughtsTokenCount === 'number' ? usage.thoughtsTokenCount : null,
+            totalTokenCount: typeof usage?.totalTokenCount === 'number' ? usage.totalTokenCount : null,
+            cachedContentTokenCount: typeof usage?.cachedContentTokenCount === 'number' ? usage.cachedContentTokenCount : null,
+            httpStatus: response.status,
+            status: response.status,
+            googleErrorCode: null,
+            googleErrorStatus: null,
+            errorClassification: 'none',
+            isTimeout: false,
+            latencyMs: totalElapsedMs,
+            headersElapsedMs,
+            bodyReadElapsedMs,
+            totalElapsedMs,
+            requestElapsedMs: Date.now() - requestStartTime,
+            ...requestStats,
+          });
           ok = true;
           break;
         }
@@ -5370,35 +5465,36 @@ Genera tu respuesta como Lidacta para la Etapa ${currentStageNum} en formato JSO
             ? 'unavailable'
             : 'http_error';
 
-        console.warn(
-          `[Lidacta Usage] ${JSON.stringify({
-            event: 'gemini_http_error',
-            outcome: 'http_error',
-            traceId: requestTraceId,
-            attempt: i + 1,
-            attemptTotal: attemptQueue.length,
-            attemptRole,
-            usedFallback: attemptRole !== 'primary',
-            model: modelName,
-            modelVersion: null,
-            usageMetadataAvailable: false,
-            promptTokenCount: null,
-            candidatesTokenCount: null,
-            thoughtsTokenCount: null,
-            totalTokenCount: null,
-            cachedContentTokenCount: null,
-            status: response.status,
-            googleErrorCode,
-            googleErrorStatus,
-            errorClassification: httpErrorClassification,
-            isTimeout: false,
-            headersElapsedMs,
-            bodyReadElapsedMs,
-            totalElapsedMs,
-            requestElapsedMs: Date.now() - requestStartTime,
-            ...requestStats,
-          })}`
-        );
+        emitUsageLog('warn', {
+          event: 'gemini_http_error',
+          outcome: classifyGeminiOutcome({ ok: false, httpStatus: response.status }),
+          attemptNumber: i + 1,
+          attempt: i + 1,
+          attemptTotal: attemptQueue.length,
+          attemptType: attemptRole,
+          attemptRole,
+          usedFallback: attemptRole !== 'primary',
+          model: modelName,
+          modelVersion: null,
+          usageMetadataAvailable: false,
+          promptTokenCount: null,
+          candidatesTokenCount: null,
+          thoughtsTokenCount: null,
+          totalTokenCount: null,
+          cachedContentTokenCount: null,
+          httpStatus: response.status,
+          status: response.status,
+          googleErrorCode,
+          googleErrorStatus,
+          errorClassification: httpErrorClassification,
+          isTimeout: false,
+          latencyMs: totalElapsedMs,
+          headersElapsedMs,
+          bodyReadElapsedMs,
+          totalElapsedMs,
+          requestElapsedMs: Date.now() - requestStartTime,
+          ...requestStats,
+        });
 
         const hasMoreModels = i < attemptQueue.length - 1;
         // Si devuelve 503 (saturación) o 429 (límite de tasa), hacemos fallback automático al siguiente modelo;
@@ -5457,39 +5553,40 @@ Genera tu respuesta como Lidacta para la Etapa ${currentStageNum} en formato JSO
 
         lastErrorWasTimeout = isTimeout;
 
-        console.warn(
-          `[Lidacta Usage] ${JSON.stringify({
-            event: 'gemini_exception',
-            outcome: isTimeout ? 'timeout' : 'exception',
-            traceId: requestTraceId,
-            attempt: i + 1,
-            attemptTotal: attemptQueue.length,
-            attemptRole,
-            usedFallback: attemptRole !== 'primary',
-            model: modelName,
-            modelVersion: null,
-            usageMetadataAvailable: false,
-            promptTokenCount: null,
-            candidatesTokenCount: null,
-            thoughtsTokenCount: null,
-            totalTokenCount: null,
-            cachedContentTokenCount: null,
-            status: null,
-            googleErrorCode: null,
-            googleErrorStatus: null,
-            errorClassification: isTimeout ? 'timeout' : 'network_or_sdk_error',
-            errorName,
-            isTimeout,
-            wasSignalAborted,
-            headersReceived,
-            headersElapsedMs: headersReceived ? headersElapsedMs : null,
-            bodyReadElapsedMs: null,
-            totalElapsedMs: errorElapsedFromFetch,
-            errorElapsedMs: errorElapsedFromFetch,
-            requestElapsedMs: Date.now() - requestStartTime,
-            ...requestStats,
-          })}`
-        );
+        emitUsageLog('warn', {
+          event: 'gemini_exception',
+          outcome: classifyGeminiOutcome({ ok: false, httpStatus: null, isTimeout }),
+          attemptNumber: i + 1,
+          attempt: i + 1,
+          attemptTotal: attemptQueue.length,
+          attemptType: attemptRole,
+          attemptRole,
+          usedFallback: attemptRole !== 'primary',
+          model: modelName,
+          modelVersion: null,
+          usageMetadataAvailable: false,
+          promptTokenCount: null,
+          candidatesTokenCount: null,
+          thoughtsTokenCount: null,
+          totalTokenCount: null,
+          cachedContentTokenCount: null,
+          httpStatus: null,
+          status: null,
+          googleErrorCode: null,
+          googleErrorStatus: null,
+          errorClassification: isTimeout ? 'timeout' : 'network_or_sdk_error',
+          errorName,
+          isTimeout,
+          wasSignalAborted,
+          headersReceived,
+          latencyMs: errorElapsedFromFetch,
+          headersElapsedMs: headersReceived ? headersElapsedMs : null,
+          bodyReadElapsedMs: null,
+          totalElapsedMs: errorElapsedFromFetch,
+          errorElapsedMs: errorElapsedFromFetch,
+          requestElapsedMs: Date.now() - requestStartTime,
+          ...requestStats,
+        });
 
         const hasMoreModels = i < attemptQueue.length - 1;
 
@@ -5527,43 +5624,48 @@ Genera tu respuesta como Lidacta para la Etapa ${currentStageNum} en formato JSO
         `rawStatus=${lastStatus || 'N/A'}, timeout=${lastErrorWasTimeout}): ${errorMsg}`
       );
       if (currentStageNum === 7) {
-        console.warn(
-          `[Lidacta Usage] ${JSON.stringify({
-            event: 'stage7_closure_error',
-            outcome: 'stage7_aborted',
-            traceId: requestTraceId,
-            attempt: attemptQueue.length,
-            attemptTotal: attemptQueue.length,
-            attemptRole: 'none',
-            usedFallback: false,
-            model: lastAttemptModel || null,
-            modelVersion: null,
-            usageMetadataAvailable: false,
-            promptTokenCount: null,
-            candidatesTokenCount: null,
-            thoughtsTokenCount: null,
-            totalTokenCount: null,
-            cachedContentTokenCount: null,
-            status: errorHttpStatus,
-            googleErrorCode: lastStatus || null,
-            googleErrorStatus: null,
-            errorClassification: !ok
-              ? lastErrorWasTimeout
-                ? 'timeout'
-                : lastStatus === 429
-                ? 'rate_limit'
-                : lastStatus === 503
-                ? 'unavailable'
-                : 'http_error'
-              : 'empty_candidate',
+        emitUsageLog('warn', {
+          event: 'stage7_closure_error',
+          outcome: classifyGeminiOutcome({
+            ok: false,
+            httpStatus: errorHttpStatus,
             isTimeout: lastErrorWasTimeout,
-            headersElapsedMs: null,
-            bodyReadElapsedMs: null,
-            totalElapsedMs: Date.now() - requestStartTime,
-            requestElapsedMs: Date.now() - requestStartTime,
-            ...requestStats,
-          })}`
-        );
+          }),
+          attemptNumber: attemptQueue.length,
+          attempt: attemptQueue.length,
+          attemptTotal: attemptQueue.length,
+          attemptType: 'none',
+          attemptRole: 'none',
+          usedFallback: false,
+          model: lastAttemptModel || null,
+          modelVersion: null,
+          usageMetadataAvailable: false,
+          promptTokenCount: null,
+          candidatesTokenCount: null,
+          thoughtsTokenCount: null,
+          totalTokenCount: null,
+          cachedContentTokenCount: null,
+          httpStatus: errorHttpStatus,
+          status: errorHttpStatus,
+          googleErrorCode: lastStatus || null,
+          googleErrorStatus: null,
+          errorClassification: !ok
+            ? lastErrorWasTimeout
+              ? 'timeout'
+              : lastStatus === 429
+              ? 'rate_limit'
+              : lastStatus === 503
+              ? 'unavailable'
+              : 'http_error'
+            : 'empty_candidate',
+          isTimeout: lastErrorWasTimeout,
+          latencyMs: Date.now() - requestStartTime,
+          headersElapsedMs: null,
+          bodyReadElapsedMs: null,
+          totalElapsedMs: Date.now() - requestStartTime,
+          requestElapsedMs: Date.now() - requestStartTime,
+          ...requestStats,
+        });
       }
       return res.status(errorHttpStatus).json({
         success: false,
@@ -5594,35 +5696,36 @@ Genera tu respuesta como Lidacta para la Etapa ${currentStageNum} en formato JSO
 
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       if (currentStageNum === 7) {
-        console.warn(
-          `[Lidacta Usage] ${JSON.stringify({
-            event: 'stage7_invalid_response',
-            outcome: 'invalid_json',
-            traceId: requestTraceId,
-            attempt: attemptQueue.length,
-            attemptTotal: attemptQueue.length,
-            attemptRole: 'none',
-            usedFallback: false,
-            model: lastAttemptModel || MODEL_NAME,
-            modelVersion: typeof data?.modelVersion === 'string' ? data.modelVersion : null,
-            usageMetadataAvailable: false,
-            promptTokenCount: null,
-            candidatesTokenCount: null,
-            thoughtsTokenCount: null,
-            totalTokenCount: null,
-            cachedContentTokenCount: null,
-            status: 502,
-            googleErrorCode: null,
-            googleErrorStatus: null,
-            errorClassification: 'invalid_stage7_json',
-            isTimeout: false,
-            headersElapsedMs: null,
-            bodyReadElapsedMs: null,
-            totalElapsedMs: Date.now() - requestStartTime,
-            requestElapsedMs: Date.now() - requestStartTime,
-            ...requestStats,
-          })}`
-        );
+        emitUsageLog('warn', {
+          event: 'stage7_invalid_response',
+          outcome: 'server_5xx',
+          attemptNumber: attemptQueue.length,
+          attempt: attemptQueue.length,
+          attemptTotal: attemptQueue.length,
+          attemptType: 'none',
+          attemptRole: 'none',
+          usedFallback: false,
+          model: lastAttemptModel || MODEL_NAME,
+          modelVersion: typeof data?.modelVersion === 'string' ? data.modelVersion : null,
+          usageMetadataAvailable: false,
+          promptTokenCount: null,
+          candidatesTokenCount: null,
+          thoughtsTokenCount: null,
+          totalTokenCount: null,
+          cachedContentTokenCount: null,
+          httpStatus: 502,
+          status: 502,
+          googleErrorCode: null,
+          googleErrorStatus: null,
+          errorClassification: 'invalid_stage7_json',
+          isTimeout: false,
+          latencyMs: Date.now() - requestStartTime,
+          headersElapsedMs: null,
+          bodyReadElapsedMs: null,
+          totalElapsedMs: Date.now() - requestStartTime,
+          requestElapsedMs: Date.now() - requestStartTime,
+          ...requestStats,
+        });
         return res.status(502).json({
           success: false,
           responseSource: 'error',
@@ -5837,37 +5940,38 @@ Genera tu respuesta como Lidacta para la Etapa ${currentStageNum} en formato JSO
       });
 
       if (!isCleanStage7String(candidateStage7Reply) || !feedbackValidation.valid) {
-        console.warn(
-          `[Lidacta Usage] ${JSON.stringify({
-            event: 'stage7_invalid_response',
-            outcome: 'invalid_final_feedback',
-            traceId: requestTraceId,
-            attempt: attemptQueue.length,
-            attemptTotal: attemptQueue.length,
-            attemptRole: 'none',
-            usedFallback: false,
-            model: lastAttemptModel || MODEL_NAME,
-            modelVersion: typeof data?.modelVersion === 'string' ? data.modelVersion : null,
-            usageMetadataAvailable: false,
-            promptTokenCount: null,
-            candidatesTokenCount: null,
-            thoughtsTokenCount: null,
-            totalTokenCount: null,
-            cachedContentTokenCount: null,
-            status: 502,
-            googleErrorCode: null,
-            googleErrorStatus: null,
-            errorClassification: !isCleanStage7String(candidateStage7Reply)
-              ? 'invalid_stage7_reply'
-              : feedbackValidation.reason || 'invalid_final_feedback',
-            isTimeout: false,
-            headersElapsedMs: null,
-            bodyReadElapsedMs: null,
-            totalElapsedMs: Date.now() - requestStartTime,
-            requestElapsedMs: Date.now() - requestStartTime,
-            ...usageRequestStats,
-          })}`
-        );
+        emitUsageLog('warn', {
+          event: 'stage7_invalid_response',
+          outcome: 'server_5xx',
+          attemptNumber: attemptQueue.length,
+          attempt: attemptQueue.length,
+          attemptTotal: attemptQueue.length,
+          attemptType: 'none',
+          attemptRole: 'none',
+          usedFallback: false,
+          model: lastAttemptModel || MODEL_NAME,
+          modelVersion: typeof data?.modelVersion === 'string' ? data.modelVersion : null,
+          usageMetadataAvailable: false,
+          promptTokenCount: null,
+          candidatesTokenCount: null,
+          thoughtsTokenCount: null,
+          totalTokenCount: null,
+          cachedContentTokenCount: null,
+          httpStatus: 502,
+          status: 502,
+          googleErrorCode: null,
+          googleErrorStatus: null,
+          errorClassification: !isCleanStage7String(candidateStage7Reply)
+            ? 'invalid_stage7_reply'
+            : feedbackValidation.reason || 'invalid_final_feedback',
+          isTimeout: false,
+          latencyMs: Date.now() - requestStartTime,
+          headersElapsedMs: null,
+          bodyReadElapsedMs: null,
+          totalElapsedMs: Date.now() - requestStartTime,
+          requestElapsedMs: Date.now() - requestStartTime,
+          ...usageRequestStats,
+        });
         return res.status(502).json({
           success: false,
           responseSource: 'error',
@@ -5979,35 +6083,36 @@ Genera tu respuesta como Lidacta para la Etapa ${currentStageNum} en formato JSO
       return;
     }
     console.error('Error en mentor respond:', error?.message || 'Error desconocido');
-    console.warn(
-      `[Lidacta Usage] ${JSON.stringify({
-        event: 'server_error',
-        outcome: 'server_error',
-        traceId: requestTraceId,
-        attempt: 0,
-        attemptTotal: 0,
-        attemptRole: 'none',
-        usedFallback: false,
-        model: null,
-        modelVersion: null,
-        usageMetadataAvailable: false,
-        promptTokenCount: null,
-        candidatesTokenCount: null,
-        thoughtsTokenCount: null,
-        totalTokenCount: null,
-        cachedContentTokenCount: null,
-        status: 500,
-        googleErrorCode: null,
-        googleErrorStatus: null,
-        errorClassification: 'unhandled_exception',
-        isTimeout: false,
-        headersElapsedMs: null,
-        bodyReadElapsedMs: null,
-        totalElapsedMs: Date.now() - requestStartTime,
-        requestElapsedMs: Date.now() - requestStartTime,
-        ...usageRequestStats,
-      })}`
-    );
+    emitUsageLog('warn', {
+      event: 'server_error',
+      outcome: 'server_5xx',
+      attemptNumber: 0,
+      attempt: 0,
+      attemptTotal: 0,
+      attemptType: 'none',
+      attemptRole: 'none',
+      usedFallback: false,
+      model: null,
+      modelVersion: null,
+      usageMetadataAvailable: false,
+      promptTokenCount: null,
+      candidatesTokenCount: null,
+      thoughtsTokenCount: null,
+      totalTokenCount: null,
+      cachedContentTokenCount: null,
+      httpStatus: 500,
+      status: 500,
+      googleErrorCode: null,
+      googleErrorStatus: null,
+      errorClassification: 'unhandled_exception',
+      isTimeout: false,
+      latencyMs: Date.now() - requestStartTime,
+      headersElapsedMs: null,
+      bodyReadElapsedMs: null,
+      totalElapsedMs: Date.now() - requestStartTime,
+      requestElapsedMs: Date.now() - requestStartTime,
+      ...usageRequestStats,
+    });
     return res.status(500).json({
       success: false,
       responseSource: 'error',
