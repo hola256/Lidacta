@@ -4926,17 +4926,28 @@ export default async function handler(
     );
 
     safeSessionContext = {
-      id: targetCaseId,
       title: activeCaseTitle,
       initialChallenge: activeCaseChallenge,
-      currentStage: currentStageNum,
-      identifiedSkills: existingSessionSkills,
-      skillEntries: existingSessionSkillEntries,
-      leaderAlternatives: existingLeaderAlternatives,
-      ...(existingSuggestedAlternatives.length > 0 ? { suggestedAlternatives: existingSuggestedAlternatives } : {}),
-      ...(existingChosenAlternative ? { chosenAlternative: existingChosenAlternative } : {}),
-      actionPlan: effectiveSessionActionPlan,
-      actionPlanExecutionStatus: reconciledExecutionStatus,
+      ...(existingSessionSkillEntries.length > 0
+        ? { skillEntries: existingSessionSkillEntries }
+        : existingSessionSkills.length > 0
+        ? { identifiedSkills: existingSessionSkills }
+        : {}),
+      ...(currentStageNum >= 3 && existingLeaderAlternatives.length > 0
+        ? { leaderAlternatives: existingLeaderAlternatives }
+        : {}),
+      ...((currentStageNum === 3 || currentStageNum === 4) && existingSuggestedAlternatives.length > 0
+        ? { suggestedAlternatives: existingSuggestedAlternatives }
+        : {}),
+      ...(currentStageNum >= 3 && existingChosenAlternative
+        ? { chosenAlternative: existingChosenAlternative }
+        : {}),
+      ...(currentStageNum >= 5 && effectiveSessionActionPlan
+        ? { actionPlan: effectiveSessionActionPlan }
+        : {}),
+      ...((currentStageNum === 6 || currentStageNum === 7) && reconciledExecutionStatus
+        ? { actionPlanExecutionStatus: reconciledExecutionStatus }
+        : {}),
       ...(currentStageNum === 7
         ? {
             learnings: structuredStage6Learnings,
@@ -5128,11 +5139,10 @@ Tu tono es humano, cercano, empático, claro, directo y ejecutivo. Jamás usas f
    - Casos Éticos / Faltas Graves / Delitos (robo, fuga de información, acoso): Indaga sobre hechos observables, evidencias y protocolos con RRHH/Legal. Queda PROHIBIDO preguntar por "acuerdos previos".
    - Caso no contemplado: Evalúa la gravedad percibida por el líder e indaga sobre lo que ocurrió concretamente antes de calificar la situación.
 
-4. MANEJO DE META-CONVERSACIÓN Y ACLARACIONES:
-   - Si el líder expresa confusión ("no entendí tu pregunta", "repite", "te confundiste"): RESPONDE ÚNICAMENTE ACLARANDO LA DUDA O REFORMULANDO LA PREGUNTA.
-   - Queda ESTRICTAMENTE PROHIBIDO tomar frases de confusión del usuario como si fueran el "Hecho" o "Situación" del caso de liderazgo, y queda PROHIBIDO generar la plantilla de resumen ante una aclaración.
-
-5. PROHIBIDO EL COPY-PASTE LITERAL: Jamás pegues frases textuales de duda del usuario dentro del resumen de validación. Redacta la síntesis interpretando la historia de fondo que motivó la consulta.
+4. MANEJO DE META-CONVERSACIÓN, ACLARACIONES Y ANTI-CICLADO:
+   - Si el líder expresa confusión ("no entendí", "a qué te refieres", "repite", "te confundiste") o indica que ya contestó: RESPONDE ÚNICAMENTE ACLARANDO LA DUDA O REFORMULANDO LA PREGUNTA. Hazlo con palabras cotidianas y sencillas (o un ejemplo breve laboral), sin repetir la pregunta o plantilla previa.
+   - Queda ESTRICTAMENTE PROHIBIDO tomar frases de confusión del usuario como si fueran el "Hecho" o "Situación" del caso, generar la plantilla de resumen ante una aclaración o hacer copy-paste literal de frases de duda dentro de la síntesis; redacta interpretando la historia de fondo.
+   - PROHIBIDO repetir preguntas ya respondidas, pedir información ya compartida o repetir síntesis, explicaciones previas o coletillas de cierre en turnos consecutivos. Si el líder ya aportó información o muestra desgaste, avanza con una pregunta diferente o habilita el avance cuando corresponda.
 
 ======================================================================
 3. INSTRUCCIONES DE LA ETAPA ACTIVA (ETAPA ${currentStageNum})
@@ -5280,7 +5290,11 @@ ESTADO REAL DEL COMPROMISO PARA EL CIERRE (ETAPA 7):
   }`
         : '';
 
-    const feedbackLanguageLocalRule = buildFeedbackLanguageLocalRule();
+    const rawFeedbackLanguageLocalRule = buildFeedbackLanguageLocalRule();
+    const feedbackLanguageLocalRule =
+      currentStageNum === 4
+        ? rawFeedbackLanguageLocalRule
+        : rawFeedbackLanguageLocalRule.replace(/\n- Simulaciones de Etapa 4:[^\n]*/g, '');
 
     const finalTurnPrompt = `${
       trailingUnrepliedUserHistory
@@ -5292,14 +5306,10 @@ ${JSON.stringify(safeSessionContext || {})}
 === ÚLTIMO MENSAJE DEL LÍDER (PRIORITARIO) ===
 "${effectiveLatestMessage}"
 
-INSTRUCCIONES LOCALES DE CONTINUIDAD Y CALIDAD CONVERSACIONAL:
-- Prioriza estrictamente el ÚLTIMO MENSAJE DEL LÍDER sobre hilos o supuestos anteriores.
-- Si el líder aclara, corrige o precisa qué le preocupa realmente, actualiza de inmediato tu comprensión y reorienta el 100% de la conversación hacia esa preocupación real, sin volver al anclaje anterior ni repetir la plantilla de 3 viñetas tras un matiz puntual.
-- Si el líder solicita detenerse, ir más despacio o profundizar ("no quiero avanzar", "espérate", "profundizar"), respeta su ritmo, no empujes el avance de etapa y devuelve "readyToAdvance": false y "advancePrompt": null.
-- Está terminantemente PROHIBIDO repetir preguntas que el líder ya respondió o pedir información ya compartida.
-- Está terminantemente PROHIBIDO repetir síntesis, explicaciones previas o coletillas de cierre en turnos consecutivos.
-- REGLA CRÍTICA ANTI-CICLADO: si el líder expresa confusión ("no entendí", "a qué te refieres") o indica que ya contestó, reformula con palabras cotidianas y sencillas (o un ejemplo breve laboral) sin repetir la pregunta o plantilla previa; si ya aportó información o muestra desgaste, avanza con una pregunta diferente o habilita el avance cuando corresponda.
-- Mantén tu respuesta breve, directa y proporcional (1 a 3 párrafos cortos), sin explicaciones innecesariamente extensas.${feedbackLanguageLocalRule}${stage2LocalRule}${stage3LocalRule}${stage4LocalRule}${stage6LocalRule}${stage7LocalRule}
+INSTRUCCIONES LOCALES DE CONTINUIDAD DEL TURNO:
+- Prioriza estrictamente el ÚLTIMO MENSAJE DEL LÍDER sobre hilos previos; si aclara o corrige su preocupación real, reorienta de inmediato la conversación sin repetir la plantilla de 3 viñetas tras un matiz puntual.
+- Si el líder solicita detenerse, ir más despacio o profundizar ("no quiero avanzar", "espérate", "profundizar"), respeta su ritmo, no empujes el avance y devuelve "readyToAdvance": false y "advancePrompt": null.
+- No repitas preguntas, síntesis ni plantillas previas; responde en 1 a 3 párrafos cortos, breves y proporcionales.${feedbackLanguageLocalRule}${stage2LocalRule}${stage3LocalRule}${stage4LocalRule}${stage6LocalRule}${stage7LocalRule}
 
 Genera tu respuesta como Lidacta para la Etapa ${currentStageNum} en formato JSON estricto.`;
 
