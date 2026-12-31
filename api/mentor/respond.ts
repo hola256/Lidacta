@@ -4925,11 +4925,55 @@ export default async function handler(
       reconciledExecutionStatus
     );
 
+    const compactSkillEntriesForContext = (entries: LeadershipSkillEntry[]) =>
+      entries
+        .filter((entry) => entry && typeof entry === 'object')
+        .map((entry: any) => {
+          const compactEvidence = Array.isArray(entry.evidenceHistory)
+            ? entry.evidenceHistory
+                .filter((ev: any) => ev && typeof ev === 'object')
+                .map((ev: any) => ({
+                  ...(ev.stage !== undefined && ev.stage !== null ? { stage: ev.stage } : {}),
+                  ...(ev.sourceType === 'simulacion_practica'
+                    ? { sourceType: ev.sourceType }
+                    : ev.source && String(ev.source).toLowerCase().includes('simul')
+                    ? { sourceType: ev.source }
+                    : {}),
+                  ...(typeof ev.evidenceText === 'string' && ev.evidenceText.trim()
+                    ? { evidenceText: ev.evidenceText }
+                    : typeof ev.text === 'string' && ev.text.trim()
+                    ? { text: ev.text }
+                    : {}),
+                }))
+            : [];
+          const compactReconsiderations =
+            Array.isArray(entry.reconsiderationHistory) && entry.reconsiderationHistory.length > 0
+              ? entry.reconsiderationHistory
+                  .filter((rec: any) => rec && typeof rec === 'object')
+                  .map((rec: any) => ({
+                    ...(rec.stage !== undefined && rec.stage !== null ? { stage: rec.stage } : {}),
+                    ...(typeof rec.reconsiderationReason === 'string' && rec.reconsiderationReason.trim()
+                      ? { reconsiderationReason: rec.reconsiderationReason }
+                      : {}),
+                    ...(rec.replacesSkill ? { replacesSkill: rec.replacesSkill } : {}),
+                    ...(rec.replacedBySkill ? { replacedBySkill: rec.replacedBySkill } : {}),
+                  }))
+              : [];
+          return {
+            skill: entry.skill,
+            status: entry.status,
+            evidenceHistory: compactEvidence,
+            ...(compactReconsiderations.length > 0
+              ? { reconsiderationHistory: compactReconsiderations }
+              : {}),
+          };
+        });
+
     safeSessionContext = {
       title: activeCaseTitle,
       initialChallenge: activeCaseChallenge,
       ...(existingSessionSkillEntries.length > 0
-        ? { skillEntries: existingSessionSkillEntries }
+        ? { skillEntries: compactSkillEntriesForContext(existingSessionSkillEntries) }
         : existingSessionSkills.length > 0
         ? { identifiedSkills: existingSessionSkills }
         : {}),
@@ -5474,11 +5518,10 @@ ESTADO REAL DEL COMPROMISO PARA EL CIERRE (ETAPA 7):
   }`
         : '';
 
-    const rawFeedbackLanguageLocalRule = buildFeedbackLanguageLocalRule();
-    const feedbackLanguageLocalRule =
-      currentStageNum === 4
-        ? rawFeedbackLanguageLocalRule
-        : rawFeedbackLanguageLocalRule.replace(/\n- Simulaciones de Etapa 4:[^\n]*/g, '');
+    const feedbackLanguageLocalRule = buildFeedbackLanguageLocalRule().replace(
+      /\n- Simulaciones de Etapa 4:[^\n]*/g,
+      ''
+    );
 
     const finalTurnPrompt = `${
       trailingUnrepliedUserHistory
