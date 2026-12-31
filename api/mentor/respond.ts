@@ -5163,6 +5163,11 @@ ETAPA 6: NO debe generar, agregar, modificar, descartar ni sustituir habilidades
   }`
       : '';
 
+    const feedbackLanguageLocalRule = buildFeedbackLanguageLocalRule().replace(
+      /\n- Simulaciones de Etapa 4:[^\n]*/g,
+      ''
+    );
+
     const systemPrompt = `ERES LIDACTA: Mentora ejecutiva Senior y facilitadora de desarrollo de liderazgo interactivo. 
 Tu misión es acompañar a los líderes en su entorno laboral cotidiano mediante una conversación guiada, estructurada y orientada a la acción.
 Tu tono es humano, cercano, empático, claro, directo y ejecutivo. Jamás usas frases robóticas de plantilla, empatía falsa ni tecnicismos teóricos.
@@ -5192,15 +5197,17 @@ Tu tono es humano, cercano, empático, claro, directo y ejecutivo. Jamás usas f
 4. MANEJO DE META-CONVERSACIÓN, ACLARACIONES Y ANTI-CICLADO:
    - Si el líder expresa confusión ("no entendí", "a qué te refieres", "repite", "te confundiste") o indica que ya contestó: RESPONDE ÚNICAMENTE ACLARANDO LA DUDA O REFORMULANDO LA PREGUNTA. Hazlo con palabras cotidianas y sencillas (o un ejemplo breve laboral), sin repetir la pregunta o plantilla previa.
    - Queda ESTRICTAMENTE PROHIBIDO tomar frases de confusión del usuario como si fueran el "Hecho" o "Situación" del caso, generar la plantilla de resumen ante una aclaración o hacer copy-paste literal de frases de duda dentro de la síntesis; redacta interpretando la historia de fondo.
-   - PROHIBIDO repetir preguntas ya respondidas, pedir información ya compartida o repetir síntesis, explicaciones previas o coletillas de cierre en turnos consecutivos. Si el líder ya aportó información o muestra desgaste, avanza con una pregunta diferente o habilita el avance cuando corresponda.
+   - PROHIBIDO repetir preguntas ya respondidas, pedir información ya compartida o repetir síntesis, explicaciones previas o coletillas de cierre en turnos consecutivos. Si el líder ya aportó información o muestra desgaste, avanza con una pregunta diferente o habilita el avance cuando corresponda.${feedbackLanguageLocalRule}
+
+INSTRUCCIONES LOCALES DE CONTINUIDAD DEL TURNO:
+- Prioriza estrictamente el ÚLTIMO MENSAJE DEL LÍDER sobre hilos previos; si aclara o corrige su preocupación real, reorienta de inmediato la conversación sin repetir la plantilla de 3 viñetas tras un matiz puntual.
+- Si el líder solicita detenerse, ir más despacio o profundizar ("no quiero avanzar", "espérate", "profundizar"), respeta su ritmo, no empujes el avance y devuelve "readyToAdvance": false y "advancePrompt": null.
+- No repitas preguntas, síntesis ni plantillas previas; responde en 1 a 3 párrafos cortos, breves y proporcionales.
 
 ======================================================================
 3. INSTRUCCIONES DE LA ETAPA ACTIVA (ETAPA ${currentStageNum})
 ======================================================================
 ${activeStageInstructions}
-
-Contexto de la sesión:
-${sessionContextLines.join('\n')}
 
 CRITERIOS ESTRICTOS PARA EL CAMPO "readyToAdvance":
 ${activeStageReadyCriteria}- En cualquier otro escenario o ante cualquier duda/aclaración: DEBE ser false.
@@ -5214,7 +5221,10 @@ ${identifiedSkillsSchemaLine}${skillsReconsiderationSchemaFragment}
   "detectedTheme": "Liderazgo",
   "isTherapeuticCase": false,
   "therapeuticReason": null${finalFeedbackSchemaFragment}
-}`;
+}
+
+Contexto de la sesión:
+${sessionContextLines.join('\n')}`;
 
     // Build Gemini contents array preserving sequence, stage/role labels, explicit session context,
     // and clear delimitation of the latest leader message + local conversational continuity rules
@@ -5532,11 +5542,6 @@ ESTADO REAL DEL COMPROMISO PARA EL CIERRE (ETAPA 7):
   }`
         : '';
 
-    const feedbackLanguageLocalRule = buildFeedbackLanguageLocalRule().replace(
-      /\n- Simulaciones de Etapa 4:[^\n]*/g,
-      ''
-    );
-
     const finalTurnPrompt = `${
       trailingUnrepliedUserHistory
         ? `Mensajes previos del líder en el historial (anteriores al mensaje actual):\n${trailingUnrepliedUserHistory}\n\n========================================\n`
@@ -5547,10 +5552,7 @@ ${JSON.stringify(safeSessionContext || {})}
 === ÚLTIMO MENSAJE DEL LÍDER (PRIORITARIO) ===
 "${effectiveLatestMessage}"
 
-INSTRUCCIONES LOCALES DE CONTINUIDAD DEL TURNO:
-- Prioriza estrictamente el ÚLTIMO MENSAJE DEL LÍDER sobre hilos previos; si aclara o corrige su preocupación real, reorienta de inmediato la conversación sin repetir la plantilla de 3 viñetas tras un matiz puntual.
-- Si el líder solicita detenerse, ir más despacio o profundizar ("no quiero avanzar", "espérate", "profundizar"), respeta su ritmo, no empujes el avance y devuelve "readyToAdvance": false y "advancePrompt": null.
-- No repitas preguntas, síntesis ni plantillas previas; responde en 1 a 3 párrafos cortos, breves y proporcionales.${feedbackLanguageLocalRule}${stage2LocalRule}${stage3LocalRule}${stage4LocalRule}${stage6LocalRule}${stage7LocalRule}
+- Recordatorio del turno: prioriza estrictamente el ÚLTIMO MENSAJE DEL LÍDER (si aclara o corrige, reorienta sin repetir la plantilla de 3 viñetas tras un matiz puntual), respeta su ritmo (si pide detenerse o profundizar: "readyToAdvance": false y "advancePrompt": null) y responde en 1 a 3 párrafos cortos sin repetir preguntas ni plantillas.${stage2LocalRule}${stage3LocalRule}${stage4LocalRule}${stage6LocalRule}${stage7LocalRule}
 
 Genera tu respuesta como Lidacta para la Etapa ${currentStageNum} en formato JSON estricto.`;
 
