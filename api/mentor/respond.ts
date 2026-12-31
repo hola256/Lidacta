@@ -820,7 +820,12 @@ REGLA LOCAL DE ETAPA 3 (RECONOCIMIENTO DE DECISIONES):
   * Está PROHIBIDO seguir comparando ventajas y desventajas después de una decisión firme.
   * Está PROHIBIDO proponer alternativas adicionales cuando el líder ya eligió.
   * Habilita el avance ("readyToAdvance": true y "advancePrompt" breve invitando a Etapa 4 opcional o Etapa 5).
-- Si el líder todavía expresa dudas, solicita orientación o pregunta por consecuencias sin elegir, acompaña su análisis manteniendo "readyToAdvance": false.
+- PROHIBIDO iniciar o desarrollar simulaciones, ensayos conversacionales o roleplay dentro de la Etapa 3 (no asumas el papel de un colaborador ni empieces la práctica en este turno); esas prácticas corresponden EXCLUSIVAMENTE a la Etapa 4.
+- Si el líder ya eligió una alternativa y expresa interés en practicar o ensayar la conversación (ej. "sí quiero practicar", "me gustaría ensayarlo", "practiquemos"), sin expresar dudas activas ni pedir detenerse o profundizar:
+  * Reconoce su decisión y explícale brevemente que la práctica se realizará en la Etapa 4.
+  * Invítalo a avanzar a la Etapa 4 SIN iniciar el ensayo en este mismo turno.
+  * Devuelve "readyToAdvance": true y un "advancePrompt" breve invitando a continuar a Etapa 4 (ej. "Avanzar a Etapa 4 para practicar la conversación").
+- Si el líder todavía expresa dudas activas, quiere explorar otras alternativas, pregunta por consecuencias sin elegir o solicita detenerse o profundizar antes de avanzar, acompaña su análisis manteniendo "readyToAdvance": false y "advancePrompt": null.
 - Contraste y trazabilidad de habilidades en Etapa 3:
   * Contrasta las habilidades vigentes (${activeList}) con la nueva información, alternativas o aclaraciones del líder.
   * No propongas habilidades nuevas sin evidencia suficiente vinculada al desafío y al historial del caso (envía objetos { "skill": "...", "evidenceText": "..." }).
@@ -5110,7 +5115,7 @@ ETAPA 6: NO debe generar, agregar, modificar, descartar ni sustituir habilidades
     const stageReadyToAdvanceCriteriaMap: Record<number, string> = {
       1: `- En Etapa 1: Debe ser true ÚNICAMENTE cuando ya se haya entregado previamente la síntesis con las 3 viñetas (**Hechos y situación**, **Dilema del líder**, **Impacto y reto principal**) Y el mensaje actual del líder confirme o valide dicha síntesis (ej. "de acuerdo", "sí", "si estoy lista", "totalmente", "correcto"). Si el líder corrige, pregunta, duda o aporta nuevos datos, DEBE ser false.\n`,
       2: `- En Etapa 2: Debe ser true ÚNICAMENTE cuando la habilidad crítica haya sido planteada Y el líder continúe o valide el avance hacia el diseño de alternativas. Si la rebate o duda, DEBE ser false.\n`,
-      3: `- En Etapa 3: Debe ser true ÚNICAMENTE cuando se haya planteado al menos una alternativa viable Y el líder la elija o valide para actuar. Si pide más alternativas o tiene dudas, DEBE ser false.\n`,
+      3: `- En Etapa 3: Debe ser true ÚNICAMENTE cuando se haya planteado al menos una alternativa viable Y (a) el líder la elija o valide para actuar, o (b) tras haberla elegido o validado, confirme que desea practicar o ensayar la conversación (devuelve un "advancePrompt" breve invitando a continuar a Etapa 4, sin iniciar el ensayo en Etapa 3). Si el líder tiene dudas activas, quiere explorar otras alternativas o solicita detenerse o profundizar antes de avanzar, DEBE ser false y "advancePrompt": null.\n`,
     };
 
     const activeStageInstructions = stageSpecificInstructionsMap[currentStageNum] || '';
