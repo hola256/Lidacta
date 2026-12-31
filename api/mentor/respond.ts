@@ -5196,12 +5196,196 @@ ${identifiedSkillsSchemaLine}${skillsReconsiderationSchemaFragment}
       }
     };
 
-    for (const msg of resolvedHistory) {
+    const normalizeHistorySignalText = (text: string): string =>
+      text
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const stripEdgePunctuation = (text: string): string =>
+      text.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '').trim();
+
+    const isStageTransitionMarkerOrPhatic = (text: string): boolean => {
+      const clean = text.trim();
+      if (!clean) return true;
+      if (/^\[avanzando a etapa \d+\]$/i.test(clean)) return true;
+      const normBare = stripEdgePunctuation(normalizeHistorySignalText(clean));
+      return /^(?:ok|okay|listo|gracias|muchas gracias|entendido|va|vale)$/.test(normBare);
+    };
+
+    const STANDALONE_LEADER_RESPONSE_RE =
+      /^(?:si|no|de acuerdo|correcto|exacto|totalmente|asi es|confirmo|valido)$/;
+
+    const PROTECTED_LEADER_PHRASES_RE =
+      /(?<![\p{L}\p{N}_])(?:no es|no fue|no dije|en realidad|lo que quise|lo que me preocupa|corrijo|aclaro|perdon|me equivoque|no exactamente|no del todo|es distinto|mas bien|preciso|puntualizo|entendiste mal|no es por ahi|te equivocaste|te confundiste|cambie|cambio de|prefiero|mejor|ya no|ahora quiero|descarto|descartar|elijo|elegi|me quedo con|decidi|voy a|reprogramo|reprogramar|reprograme|pospongo|posponer|ajusto|modifico|cancelo|no estoy de acuerdo|no me parece|dudo|no estoy segur[oa]|aun no|todavia no|parcialmente|solo una parte|no quiero avanzar)(?![\p{L}\p{N}_])/u;
+
+    const isProtectedLeaderSignal = (
+      text: string
+    ): { keySignal: boolean; substantive: boolean; protected: boolean } => {
+      const clean = text.trim();
+      if (isStageTransitionMarkerOrPhatic(clean)) {
+        return { keySignal: false, substantive: false, protected: false };
+      }
+      const norm = normalizeHistorySignalText(clean);
+      const normBare = stripEdgePunctuation(norm);
+      const isStandaloneResponse = STANDALONE_LEADER_RESPONSE_RE.test(normBare);
+      const matchesPhrase = PROTECTED_LEADER_PHRASES_RE.test(norm);
+      const isStage6Signal =
+        detectStage6ExecutionCorrection(clean, null) === 'not_executed' ||
+        isExplicitStage6ExecutionAffirmation(clean);
+      const keySignal = isStandaloneResponse || matchesPhrase || isStage6Signal;
+      const substantive = clean.length >= 25;
+      return { keySignal, substantive, protected: keySignal || substantive };
+    };
+
+    const selectHistoryForModelContents = (
+      historyItems: any[],
+      activeStage: number
+    ): { selectedHistory: any[]; omittedCount: number } => {
+      if (!Array.isArray(historyItems) || historyItems.length === 0) {
+        return { selectedHistory: [], omittedCount: 0 };
+      }
+
+      const explicitStages = historyItems.map((m: any) => {
+        const raw = m?.stage;
+        if (raw === undefined || raw === null || raw === '') return null;
+        const parsed = Number(raw);
+        return Number.isFinite(parsed) && parsed >= 1 && parsed <= 7 ? Math.trunc(parsed) : null;
+      });
+      const hasAnyValidStage = explicitStages.some((s) => s !== null);
+
+      const keepIndices = new Set<number>();
+      const getMsgText = (m: any): string => (m?.text || m?.content || '').trim();
+      const isLeaderMsg = (m: any): boolean => m?.sender === 'leader' || m?.role === 'user';
+
+      if (!hasAnyValidStage) {
+        // Historial 100% legado sin campo stage: cola reciente completa + antecedentes filtrados
+        const recentStart = Math.max(0, historyItems.length - 6);
+        for (let i = recentStart; i < historyItems.length; i++) {
+          keepIndices.add(i);
+        }
+        let lastEarlierModelIdx = -1;
+        for (let i = 0; i < recentStart; i++) {
+          const msg = historyItems[i];
+          const text = getMsgText(msg);
+          if (!text) continue;
+          if (isLeaderMsg(msg)) {
+            if (isProtectedLeaderSignal(text).protected) {
+              keepIndices.add(i);
+            }
+          } else {
+            lastEarlierModelIdx = i;
+          }
+        }
+        if (lastEarlierModelIdx !== -1) {
+          keepIndices.add(lastEarlierModelIdx);
+        }
+      } else {
+        // Inferencia posicional conservadora para mensajes mixtos sin stage
+        let lastValidStage: number | null = null;
+        const effectiveStages: Array<number | null> = explicitStages.map((s) => {
+          if (s !== null) {
+            lastValidStage = s;
+            return s;
+          }
+          return lastValidStage;
+        });
+
+        let lastStage1ModelIdx = -1;
+        let lastStage6ModelIdx = -1;
+        const prevSubstantiveLeaderIndices: number[] = [];
+        const e1ToE5SubstantiveLeaderIndices: number[] = [];
+
+        for (let i = 0; i < historyItems.length; i++) {
+          const msg = historyItems[i];
+          const text = getMsgText(msg);
+          if (!text) continue;
+          const effStage = effectiveStages[i];
+          const leader = isLeaderMsg(msg);
+
+          if (effStage === activeStage) {
+            // Conservar íntegramente todos los mensajes de la etapa activa E1–E7
+            keepIndices.add(i);
+            continue;
+          }
+
+          if (effStage !== null && effStage > activeStage) {
+            // Etapas posteriores tras retroceso manual: proteger señales clave del líder
+            if (leader && isProtectedLeaderSignal(text).keySignal) {
+              keepIndices.add(i);
+            }
+            continue;
+          }
+
+          // Etapas anteriores (incluyendo mensajes líderes sin etapa previa en historial mixto)
+          if (!leader) {
+            if (effStage === 1) lastStage1ModelIdx = i;
+            if (effStage === 6) lastStage6ModelIdx = i;
+            continue;
+          }
+
+          const signal = isProtectedLeaderSignal(text);
+          if (activeStage === 2) {
+            if (effStage === 1) {
+              if (!isStageTransitionMarkerOrPhatic(text)) keepIndices.add(i);
+            } else if (signal.keySignal) {
+              keepIndices.add(i);
+            }
+          } else if (activeStage === 3 || activeStage === 4) {
+            if (signal.protected) keepIndices.add(i);
+          } else if (activeStage === 5 || activeStage === 6) {
+            if (signal.keySignal) keepIndices.add(i);
+            if (signal.substantive) prevSubstantiveLeaderIndices.push(i);
+          } else if (activeStage === 7) {
+            if (effStage === 6) {
+              if (!isStageTransitionMarkerOrPhatic(text)) keepIndices.add(i);
+            } else {
+              if (signal.keySignal) keepIndices.add(i);
+              if (signal.substantive) e1ToE5SubstantiveLeaderIndices.push(i);
+            }
+          }
+        }
+
+        if (activeStage === 2 || activeStage === 3 || activeStage === 4) {
+          if (lastStage1ModelIdx !== -1) keepIndices.add(lastStage1ModelIdx);
+        } else if (activeStage === 5 || activeStage === 6) {
+          for (const idx of prevSubstantiveLeaderIndices.slice(-4)) {
+            keepIndices.add(idx);
+          }
+        } else if (activeStage === 7) {
+          for (const idx of e1ToE5SubstantiveLeaderIndices.slice(0, 2)) {
+            keepIndices.add(idx);
+          }
+          for (const idx of e1ToE5SubstantiveLeaderIndices.slice(-4)) {
+            keepIndices.add(idx);
+          }
+          if (lastStage6ModelIdx !== -1) keepIndices.add(lastStage6ModelIdx);
+        }
+      }
+
+      const selectedHistory = historyItems.filter((_, idx) => keepIndices.has(idx));
+      return {
+        selectedHistory,
+        omittedCount: Math.max(0, historyItems.length - selectedHistory.length),
+      };
+    };
+
+    const { selectedHistory: modelHistory, omittedCount: omittedHistoryCount } =
+      selectHistoryForModelContents(resolvedHistory, currentStageNum);
+
+    for (const msg of modelHistory) {
       const msgText = (msg.text || msg.content || '').trim();
       if (!msgText) continue;
       const role: 'user' | 'model' =
         msg.sender === 'leader' || msg.role === 'user' ? 'user' : 'model';
       pushHistoryTurn(role, msgText, msg.stage);
+    }
+
+    if (omittedHistoryCount > 0 && contents.length > 0) {
+      contents[0].parts[0].text =
+        `[Se omitieron intercambios antiguos ya consolidados en el contexto de sesión; conserva continuidad y no repitas preguntas ya respondidas.]\n\n${contents[0].parts[0].text}`;
     }
 
     let trailingUnrepliedUserHistory = '';
