@@ -4368,6 +4368,7 @@ export const maxDuration = 60; // 60 segundos de timeout
 export const MENTOR_MAX_BODY_BYTES = 160 * 1024; // 160 KB máximo por solicitud
 export const MENTOR_MAX_MESSAGE_CHARS = 4000;
 export const MENTOR_MAX_HISTORY_TURNS = 60;
+export const MENTOR_MAX_RAW_HISTORY_TURNS = 200;
 export const MENTOR_RATE_LIMIT_MAX_REQUESTS = 20;
 export const MENTOR_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000; // 5 minutos
 const MENTOR_RATE_LIMIT_MAX_TRACKED_USERS = 5000;
@@ -4741,11 +4742,11 @@ export default async function handler(
       ? history
       : [];
 
-    if (rawHistory.length > MENTOR_MAX_HISTORY_TURNS) {
+    if (rawHistory.length > MENTOR_MAX_RAW_HISTORY_TURNS) {
       return res.status(400).json({
         success: false,
         error: 'HISTORY_TOO_LONG',
-        message: `El historial excede el máximo permitido de ${MENTOR_MAX_HISTORY_TURNS} turnos.`,
+        message: `El historial excede el máximo permitido de ${MENTOR_MAX_RAW_HISTORY_TURNS} turnos.`,
       });
     }
 
@@ -5423,6 +5424,14 @@ ${identifiedSkillsSchemaLine}${skillsReconsiderationSchemaFragment}
 
     const { selectedHistory: modelHistory, omittedCount: omittedHistoryCount } =
       selectHistoryForModelContents(resolvedHistory, currentStageNum);
+
+    if (modelHistory.length > MENTOR_MAX_HISTORY_TURNS) {
+      return res.status(400).json({
+        success: false,
+        error: 'HISTORY_TOO_LONG',
+        message: `El historial seleccionado excede el máximo permitido de ${MENTOR_MAX_HISTORY_TURNS} turnos.`,
+      });
+    }
 
     for (const msg of modelHistory) {
       const msgText = (msg.text || msg.content || '').trim();
